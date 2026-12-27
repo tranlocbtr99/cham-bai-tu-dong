@@ -30,7 +30,10 @@ export async function loadExams(): Promise<Exam[]> {
     const raw = await AsyncStorage.getItem(EXAMS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (e): e is Exam => Boolean(e && typeof e === 'object' && typeof e.id === 'string')
+    );
   } catch {
     return [];
   }
@@ -65,7 +68,11 @@ export async function loadAllPapers(): Promise<GradedPaper[]> {
     const raw = await AsyncStorage.getItem(PAPERS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (p): p is GradedPaper =>
+        Boolean(p && typeof p === 'object' && typeof p.id === 'string' && typeof p.examId === 'string')
+    );
   } catch {
     return [];
   }
@@ -82,11 +89,27 @@ export async function loadPapersByExam(examId: string): Promise<GradedPaper[]> {
 
 export async function addGradedPaper(paper: GradedPaper): Promise<GradedPaper[]> {
   const all = await loadAllPapers();
-  // Replace if same examId + same non-empty SBD exists (re-scan)
-  const filtered = paper.studentSbd
-    ? all.filter((p) => !(p.examId === paper.examId && p.studentSbd === paper.studentSbd))
-    : all;
-  const next = [paper, ...filtered];
+  const normSbd = paper.studentSbd?.trim() || '';
+  const previousSameStudent = normSbd
+    ? all.find((p) => p.examId === paper.examId && (p.studentSbd?.trim() || '') === normSbd)
+    : undefined;
+
+  const normalizedPaper: GradedPaper = {
+    ...paper,
+    studentSbd: normSbd,
+    studentName: paper.studentName || previousSameStudent?.studentName,
+  };
+
+  // Replace if same paper.id or same examId + same non-empty SBD exists (re-scan)
+  const filtered = all.filter((p) => {
+    if (p.id === normalizedPaper.id) return false;
+    if (normSbd && p.examId === normalizedPaper.examId && (p.studentSbd?.trim() || '') === normSbd) {
+      return false;
+    }
+    return true;
+  });
+
+  const next = [normalizedPaper, ...filtered];
   await saveAllPapers(next);
   return next;
 }
@@ -100,7 +123,11 @@ export async function loadSettings(): Promise<AppSettings> {
   try {
     const raw = await AsyncStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return DEFAULT_SETTINGS;
+    }
+    return { ...DEFAULT_SETTINGS, ...parsed };
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -116,7 +143,32 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
  */
 export async function ensureSeedData(): Promise<Exam[]> {
   const existing = await loadExams();
-  if (existing.length > 0) return existing;
+  if (existing.length > 0) {
+    // Auto-migrate unmodified legacy sample exam whose maxScore was 10 instead of 7 (3 + 2 + 2)
+    let migrated = false;
+    const next = existing.map((exam) => {
+      if (
+        exam.id === 'exam-lhc-sample-1' &&
+        exam.scoring.part1ActiveCount === 12 &&
+        exam.scoring.part1PointsPerQuestion === 0.25 &&
+        exam.scoring.part2ActiveCount === 2 &&
+        exam.scoring.part3ActiveCount === 4 &&
+        exam.scoring.part3PointsPerQuestion === 0.5 &&
+        exam.scoring.maxScore === 10
+      ) {
+        migrated = true;
+        return {
+          ...exam,
+          scoring: { ...exam.scoring, maxScore: 7 },
+        };
+      }
+      return exam;
+    });
+    if (migrated) {
+      await saveExams(next);
+    }
+    return next;
+  }
 
   const now = new Date().toISOString();
   const sampleExam: Exam = {
@@ -133,7 +185,7 @@ export async function ensureSeedData(): Promise<Exam[]> {
       part2ActiveCount: 2,
       part3PointsPerQuestion: 0.5,
       part3ActiveCount: 4,
-      maxScore: 10,
+      maxScore: 7,
     },
     answerKeys: [
       {

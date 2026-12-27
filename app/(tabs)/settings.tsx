@@ -1,20 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator,
   Alert,
   Image,
+  KeyboardAvoidingView,
   Linking,
+  Platform,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
-  TextInput,
-  TouchableOpacity,
   View,
 } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { COLORS, RADIUS, SHADOWS, SPACING } from '@/constants/theme';
+import { Button, Card, Divider, Switch, TextInput } from 'react-native-paper';
+import { COLORS, LAYOUT, RADIUS, SHADOWS, SPACING, TYPOGRAPHY } from '@/constants/theme';
 import { AppSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from '@/storage/storage';
 import {
   applyOtaUpdateNow,
@@ -27,230 +27,406 @@ export default function SettingsScreen() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [checkingOta, setCheckingOta] = useState(false);
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
+  const [savedToast, setSavedToast] = useState(false);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const versionInfo = getAppVersionInfo();
 
   useEffect(() => {
-    loadSettings().then(setSettings);
+    let mounted = true;
+    loadSettings()
+      .then((loaded) => {
+        if (mounted) setSettings(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
-  const updateSetting = async <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
+  const flashSaved = () => {
+    setSavedToast(true);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setSavedToast(false), 1600);
+  };
+
+  const persistSettings = async (next: AppSettings) => {
+    try {
+      await saveSettings(next);
+      flashSaved();
+    } catch {
+      // Ignore transient storage errors
+    }
+  };
+
+  const updateImmediate = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     const next = { ...settings, [key]: value };
     setSettings(next);
-    await saveSettings(next);
+    persistSettings(next);
+  };
+
+  const updateTextField = <K extends 'schoolName' | 'teacherName'>(key: K, value: string) => {
+    const next = { ...settings, [key]: value };
+    setSettings(next);
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      persistSettings(next);
+    }, 450);
+  };
+
+  const flushTextField = () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    persistSettings(settings);
+  };
+
+  const openExternalUrl = async (url: string) => {
+    try {
+      const supported = await Linking.canOpenURL(url);
+      if (supported) {
+        await Linking.openURL(url);
+      } else {
+        Alert.alert('Không thể mở liên kết', url);
+      }
+    } catch {
+      Alert.alert('Không thể mở liên kết', 'Vui lòng kiểm tra trình duyệt hoặc kết nối mạng.');
+    }
   };
 
   const handleCheckOta = async () => {
     setCheckingOta(true);
-    const res = await checkForOtaUpdate();
-    setOtaResult(res);
-    setCheckingOta(false);
+    try {
+      const res = await checkForOtaUpdate();
+      setOtaResult(res);
 
-    if (res.status === 'updated') {
-      Alert.alert(
-        'Đã sẵn sàng bản cập nhật OTA',
-        res.message,
-        [
+      if (res.status === 'updated') {
+        Alert.alert('Đã sẵn sàng bản cập nhật OTA', res.message, [
           { text: 'Để sau', style: 'cancel' },
           { text: 'Khởi động lại ngay', onPress: () => applyOtaUpdateNow() },
-        ]
-      );
-    } else if (res.status === 'update_available' && res.latestReleaseUrl) {
-      Alert.alert('Có bản phát hành mới', res.message, [
-        { text: 'Đóng', style: 'cancel' },
-        { text: 'Mở GitHub Releases', onPress: () => Linking.openURL(res.latestReleaseUrl!) },
-      ]);
+        ]);
+      } else if (res.status === 'update_available' && res.latestReleaseUrl) {
+        const releaseUrl = res.latestReleaseUrl;
+        Alert.alert('Có bản phát hành mới', res.message, [
+          { text: 'Đóng', style: 'cancel' },
+          { text: 'Mở GitHub Releases', onPress: () => openExternalUrl(releaseUrl) },
+        ]);
+      }
+    } catch {
+      setOtaResult({
+        status: 'error',
+        currentVersion: versionInfo.version,
+        message: 'Không thể kiểm tra cập nhật lúc này. Vui lòng thử lại sau.',
+      });
+    } finally {
+      setCheckingOta(false);
     }
   };
 
+  const otaStatusIcon =
+    otaResult?.status === 'updated' || otaResult?.status === 'up_to_date'
+      ? 'checkmark-circle'
+      : otaResult?.status === 'error'
+        ? 'alert-circle'
+        : 'information-circle';
+
+  const otaStatusIconColor =
+    otaResult?.status === 'updated' || otaResult?.status === 'up_to_date'
+      ? COLORS.successDark
+      : otaResult?.status === 'error'
+        ? COLORS.dangerDark
+        : COLORS.primaryDark;
+
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
-      <ScrollView contentContainerStyle={styles.content}>
-        <View style={styles.brandCard}>
-          <Image source={require('../../assets/icon.png')} style={styles.logo} />
-          <View style={{ flex: 1 }}>
-            <Text style={styles.appName}>Chấm bài tự động</Text>
-            <Text style={styles.versionText}>
-              Phiên bản {versionInfo.version} • Kênh OTA: {versionInfo.channel}
-            </Text>
-            <Text style={styles.updateIdText}>Mã gói: {versionInfo.updateId}</Text>
-          </View>
-        </View>
-
-        {/* OTA Update Card */}
-        <View style={styles.card}>
-          <View style={styles.cardTitleRow}>
-            <Ionicons name="cloud-download-outline" size={20} color={COLORS.primary} />
-            <Text style={styles.cardTitle}>Cập nhật OTA tự động</Text>
-          </View>
-          <Text style={styles.cardDesc}>
-            Nhận các bản nâng cấp giao diện, thuật toán OMR và mẫu phiếu mới trực tiếp qua mạng (EAS
-            Update) mà không cần gỡ cài đặt ứng dụng.
-          </Text>
-
-          {otaResult && (
-            <View
-              style={[
-                styles.otaStatusBox,
-                otaResult.status === 'updated' && styles.otaStatusSuccess,
-                otaResult.status === 'error' && styles.otaStatusError,
-              ]}
-            >
-              <Text style={styles.otaStatusText}>{otaResult.message}</Text>
-            </View>
-          )}
-
-          <TouchableOpacity
-            style={styles.otaBtn}
-            onPress={handleCheckOta}
-            disabled={checkingOta}
-          >
-            {checkingOta ? (
-              <ActivityIndicator color="#FFFFFF" size="small" />
-            ) : (
-              <Ionicons name="refresh" size={18} color="#FFFFFF" />
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 16}
+      >
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          contentContainerStyle={styles.content}
+        >
+          <View style={styles.headerRow}>
+            <Text style={styles.screenTitle}>Cài đặt & OTA</Text>
+            {savedToast && (
+              <View style={styles.savedPill}>
+                <Ionicons name="checkmark" size={13} color={COLORS.successDark} />
+                <Text style={styles.savedPillText}>Đã lưu</Text>
+              </View>
             )}
-            <Text style={styles.otaBtnText}>
-              {checkingOta ? 'Đang kiểm tra bản mới...' : 'Kiểm tra cập nhật OTA ngay'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.githubLinkBtn}
-            onPress={() => Linking.openURL(`https://github.com/${versionInfo.githubRepo}`)}
-          >
-            <Ionicons name="logo-github" size={16} color={COLORS.textSecondary} />
-            <Text style={styles.githubLinkText}>github.com/{versionInfo.githubRepo}</Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* Grading Preferences */}
-        <View style={styles.card}>
-          <View style={styles.cardTitleRow}>
-            <Ionicons name="options-outline" size={20} color={COLORS.primary} />
-            <Text style={styles.cardTitle}>Tùy chọn chấm bài</Text>
           </View>
 
-          <View style={styles.switchRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.switchTitle}>Rung phản hồi khi chấm xong</Text>
-              <Text style={styles.switchDesc}>Rung nhẹ xác nhận mỗi khi quét thành công 1 phiếu</Text>
+          <LinearGradient colors={COLORS.heroGradient} style={styles.brandCard}>
+            <Image source={require('../../assets/icon.png')} style={styles.logo} />
+            <View style={styles.brandInfo}>
+              <Text style={styles.appName} numberOfLines={1}>
+                Chấm bài tự động
+              </Text>
+              <Text style={styles.versionText} numberOfLines={1}>
+                Phiên bản {versionInfo.version} • Kênh: {versionInfo.channel}
+              </Text>
+              <Text style={styles.updateIdText} numberOfLines={1} ellipsizeMode="middle">
+                Mã gói: {versionInfo.updateId}
+              </Text>
             </View>
-            <Switch
-              value={settings.hapticsEnabled}
-              onValueChange={(v) => updateSetting('hapticsEnabled', v)}
-              trackColor={{ false: COLORS.border, true: COLORS.primaryLight }}
-              thumbColor={settings.hapticsEnabled ? COLORS.primary : '#F4F4F5'}
-            />
-          </View>
+          </LinearGradient>
 
-          <View style={styles.switchRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.switchTitle}>Tự động canh khung phiếu</Text>
-              <Text style={styles.switchDesc}>Hiển thị khung căn 4 góc định vị trên camera</Text>
-            </View>
-            <Switch
-              value={settings.autoCapture}
-              onValueChange={(v) => updateSetting('autoCapture', v)}
-              trackColor={{ false: COLORS.border, true: COLORS.primaryLight }}
-              thumbColor={settings.autoCapture ? COLORS.primary : '#F4F4F5'}
-            />
-          </View>
+          {/* OTA Update Card */}
+          <Card mode="elevated" elevation={1} style={styles.card}>
+            <Card.Content style={styles.cardContent}>
+              <View style={styles.cardTitleRow}>
+                <Ionicons name="cloud-download-outline" size={20} color={COLORS.primary} />
+                <Text style={styles.cardTitle}>Cập nhật OTA tự động</Text>
+              </View>
+              <Text style={styles.cardDesc}>
+                Nhận bản nâng cấp giao diện, thuật toán OMR và mẫu phiếu mới qua mạng mà không cần
+                gỡ cài đặt ứng dụng.
+              </Text>
 
-          <Text style={styles.inputLabel}>Tên trường mặc định</Text>
-          <TextInput
-            style={styles.input}
-            value={settings.schoolName}
-            onChangeText={(v) => updateSetting('schoolName', v)}
-            placeholder="Trường THPT Lê Hoàng Chiếu"
-          />
+              {otaResult && (
+                <View
+                  style={[
+                    styles.otaStatusBox,
+                    (otaResult.status === 'updated' || otaResult.status === 'up_to_date') &&
+                      styles.otaStatusSuccess,
+                    otaResult.status === 'error' && styles.otaStatusError,
+                  ]}
+                >
+                  <Ionicons name={otaStatusIcon} size={18} color={otaStatusIconColor} />
+                  <Text style={styles.otaStatusText}>{otaResult.message}</Text>
+                </View>
+              )}
 
-          <Text style={styles.inputLabel}>Họ tên giáo viên</Text>
-          <TextInput
-            style={styles.input}
-            value={settings.teacherName}
-            onChangeText={(v) => updateSetting('teacherName', v)}
-            placeholder="Nhập tên giáo viên (tùy chọn)"
-          />
-        </View>
-      </ScrollView>
+              <Button
+                mode="contained"
+                icon="refresh"
+                loading={checkingOta}
+                disabled={checkingOta}
+                style={styles.otaBtn}
+                contentStyle={styles.otaBtnContent}
+                labelStyle={styles.otaBtnLabel}
+                onPress={handleCheckOta}
+              >
+                {checkingOta ? 'Đang kiểm tra bản mới...' : 'Kiểm tra cập nhật OTA'}
+              </Button>
+
+              <Button
+                mode="text"
+                icon="github"
+                compact
+                textColor={COLORS.textSecondary}
+                style={styles.githubLinkBtn}
+                labelStyle={styles.githubLinkLabel}
+                onPress={() => openExternalUrl(`https://github.com/${versionInfo.githubRepo}`)}
+              >
+                github.com/{versionInfo.githubRepo}
+              </Button>
+            </Card.Content>
+          </Card>
+
+          {/* Grading Preferences */}
+          <Card mode="elevated" elevation={1} style={styles.card}>
+            <Card.Content style={styles.cardContent}>
+              <View style={styles.cardTitleRow}>
+                <Ionicons name="options-outline" size={20} color={COLORS.primary} />
+                <Text style={styles.cardTitle}>Tùy chọn chấm bài</Text>
+              </View>
+
+              <View style={styles.switchRow}>
+                <View style={styles.switchTextWrap}>
+                  <Text style={styles.switchTitle}>Rung phản hồi khi chấm xong</Text>
+                  <Text style={styles.switchDesc}>
+                    Rung nhẹ xác nhận mỗi khi quét thành công 1 phiếu
+                  </Text>
+                </View>
+                <Switch
+                  value={settings.hapticsEnabled}
+                  onValueChange={(v) => updateImmediate('hapticsEnabled', v)}
+                  color={COLORS.primary}
+                />
+              </View>
+
+              <Divider style={styles.rowDivider} />
+
+              <View style={styles.switchRow}>
+                <View style={styles.switchTextWrap}>
+                  <Text style={styles.switchTitle}>Tự động canh khung phiếu</Text>
+                  <Text style={styles.switchDesc}>Hiển thị khung căn 4 góc định vị trên camera</Text>
+                </View>
+                <Switch
+                  value={settings.autoCapture}
+                  onValueChange={(v) => updateImmediate('autoCapture', v)}
+                  color={COLORS.primary}
+                />
+              </View>
+
+              <Divider style={styles.rowDivider} />
+
+              <View style={styles.inputsWrap}>
+                <TextInput
+                  mode="outlined"
+                  label="Tên trường mặc định"
+                  value={settings.schoolName}
+                  onChangeText={(v) => updateTextField('schoolName', v)}
+                  onBlur={flushTextField}
+                  placeholder="Trường THPT Lê Hoàng Chiếu"
+                  returnKeyType="next"
+                  outlineStyle={styles.inputOutline}
+                  style={styles.input}
+                />
+
+                <TextInput
+                  mode="outlined"
+                  label="Họ tên giáo viên"
+                  value={settings.teacherName}
+                  onChangeText={(v) => updateTextField('teacherName', v)}
+                  onBlur={flushTextField}
+                  placeholder="Nhập tên giáo viên (tùy chọn)"
+                  returnKeyType="done"
+                  outlineStyle={styles.inputOutline}
+                  style={styles.input}
+                />
+              </View>
+            </Card.Content>
+          </Card>
+
+          <Text style={styles.footerNote}>
+            Phát triển cho Trường THPT Lê Hoàng Chiếu • Chấm trắc nghiệm OMR ngoại tuyến
+          </Text>
+        </ScrollView>
+      </KeyboardAvoidingView>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
-  content: { padding: SPACING.lg, gap: 16, paddingBottom: 40 },
+  flex: { flex: 1 },
+  content: {
+    paddingHorizontal: LAYOUT.screenPadding,
+    paddingTop: SPACING.md,
+    paddingBottom: SPACING.xxl + SPACING.md,
+    gap: SPACING.lg,
+  },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: SPACING.xs,
+  },
+  screenTitle: { ...TYPOGRAPHY.screenTitle, color: COLORS.text },
+  savedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: COLORS.successLight,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADIUS.full,
+  },
+  savedPillText: { ...TYPOGRAPHY.badge, color: COLORS.successDark },
   brandCard: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 14,
-    backgroundColor: COLORS.darkBg,
     borderRadius: RADIUS.lg,
-    padding: SPACING.lg,
+    padding: LAYOUT.cardPadding,
     ...SHADOWS.md,
   },
-  logo: { width: 58, height: 58, borderRadius: 14 },
-  appName: { color: '#FFFFFF', fontSize: 19, fontWeight: '800' },
-  versionText: { color: '#93C5FD', fontSize: 13, marginTop: 2 },
-  updateIdText: { color: '#64748B', fontSize: 11, marginTop: 2 },
+  logo: {
+    width: 54,
+    height: 54,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.28)',
+  },
+  brandInfo: { flex: 1 },
+  appName: { color: COLORS.textInverse, fontSize: 18, fontWeight: '800', letterSpacing: -0.2 },
+  versionText: { color: COLORS.heroTextMuted, fontSize: 13, fontWeight: '500', marginTop: 2 },
+  updateIdText: { color: COLORS.heroTextSubtle, fontSize: 11, opacity: 0.85, marginTop: 3 },
   card: {
     backgroundColor: COLORS.surface,
     borderRadius: RADIUS.lg,
-    padding: SPACING.lg,
     borderWidth: 1,
     borderColor: COLORS.border,
-    ...SHADOWS.sm,
   },
-  cardTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 },
-  cardTitle: { fontSize: 16, fontWeight: '800', color: COLORS.text },
-  cardDesc: { fontSize: 13, color: COLORS.textSecondary, lineHeight: 19, marginBottom: 14 },
+  cardContent: {
+    paddingVertical: LAYOUT.cardPadding,
+    paddingHorizontal: LAYOUT.cardPadding,
+  },
+  cardTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+    marginBottom: SPACING.sm,
+  },
+  cardTitle: { ...TYPOGRAPHY.cardTitle, fontWeight: '800', color: COLORS.text },
+  cardDesc: { ...TYPOGRAPHY.bodySmall, color: COLORS.textSecondary, marginBottom: 14 },
   otaStatusBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: SPACING.sm,
     backgroundColor: COLORS.primarySoft,
-    padding: 12,
+    padding: SPACING.md,
     borderRadius: RADIUS.md,
-    marginBottom: 12,
+    marginBottom: SPACING.md,
   },
   otaStatusSuccess: { backgroundColor: COLORS.successLight },
   otaStatusError: { backgroundColor: COLORS.dangerLight },
-  otaStatusText: { fontSize: 13, fontWeight: '600', color: COLORS.text },
+  otaStatusText: { flex: 1, fontSize: 13, lineHeight: 18, fontWeight: '600', color: COLORS.text },
   otaBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: COLORS.primary,
-    paddingVertical: 13,
     borderRadius: RADIUS.md,
   },
-  otaBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 14 },
-  githubLinkBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    marginTop: 12,
-    paddingVertical: 6,
+  otaBtnContent: {
+    height: 44,
   },
-  githubLinkText: { fontSize: 13, color: COLORS.textSecondary, fontWeight: '600' },
+  otaBtnLabel: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  githubLinkBtn: {
+    marginTop: SPACING.xs,
+    alignSelf: 'center',
+  },
+  githubLinkLabel: {
+    fontSize: 12.5,
+    fontWeight: '600',
+  },
   switchRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: COLORS.borderLight,
+    gap: SPACING.md,
+    paddingVertical: 8,
   },
+  switchTextWrap: { flex: 1 },
   switchTitle: { fontSize: 14, fontWeight: '700', color: COLORS.text },
-  switchDesc: { fontSize: 12, color: COLORS.textSecondary, marginTop: 2 },
-  inputLabel: { fontSize: 13, fontWeight: '700', color: COLORS.text, marginTop: 14, marginBottom: 6 },
+  switchDesc: { ...TYPOGRAPHY.caption, color: COLORS.textSecondary, marginTop: 2 },
+  rowDivider: {
+    backgroundColor: COLORS.borderLight,
+    marginVertical: 4,
+  },
+  inputsWrap: {
+    marginTop: SPACING.md,
+    gap: SPACING.md,
+  },
   input: {
-    backgroundColor: COLORS.bg,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.md,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    backgroundColor: COLORS.surface,
     fontSize: 14,
-    color: COLORS.text,
+  },
+  inputOutline: {
+    borderRadius: RADIUS.md,
+  },
+  footerNote: {
+    ...TYPOGRAPHY.caption,
+    color: COLORS.textMuted,
+    textAlign: 'center',
+    paddingHorizontal: SPACING.md,
   },
 });

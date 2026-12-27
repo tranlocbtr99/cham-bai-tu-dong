@@ -51,8 +51,14 @@ interface DarkBlob {
  * Decodes a base64 or Uint8Array JPEG into a grayscale image with a precomputed integral image.
  */
 export function decodeJpegToGray(jpegBytes: Uint8Array): GrayImage {
+  if (!jpegBytes || jpegBytes.length === 0) {
+    throw new Error('Dữ liệu ảnh JPEG trống hoặc không hợp lệ.');
+  }
   const decoded = jpeg.decode(jpegBytes, { useTArray: true, formatAsRGBA: true });
   const { width, height, data: rgba } = decoded;
+  if (width <= 0 || height <= 0) {
+    throw new Error('Kích thước ảnh không hợp lệ.');
+  }
   const gray = new Uint8Array(width * height);
 
   for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
@@ -113,7 +119,7 @@ export function findBlackSquareMarkers(img: GrayImage): DarkBlob[] {
       const localMean = rectMean(img, x - winR, y - winR, x + winR, y + winR);
       const val = img.data[y * img.width + x];
       // Marker squares are significantly darker than surrounding paper
-      if (val < localMean * 0.62 && val < 125) {
+      if (val < localMean * 0.62 && val < 140) {
         bin[sy * sw + sx] = 1;
       }
     }
@@ -126,8 +132,8 @@ export function findBlackSquareMarkers(img: GrayImage): DarkBlob[] {
   const minSide = Math.max(4, Math.round(sw * 0.015));
   const maxSide = Math.round(sw * 0.075);
 
-  for (let sy = 1; sy < sh - 1; sy++) {
-    for (let sx = 1; sx < sw - 1; sx++) {
+  for (let sy = 0; sy < sh; sy++) {
+    for (let sx = 0; sx < sw; sx++) {
       const idx = sy * sw + sx;
       if (!bin[idx] || visited[idx]) continue;
 
@@ -232,14 +238,20 @@ export function detectSheetFiducials(
   const W = img.width;
   const H = img.height;
   const diag = Math.hypot(W, H);
+  // Prefer true fiducial-sized squares over smaller filled pencil bubbles
+  const minFiducialSide = Math.min(W, H) * 0.019;
+  const largeBlobs = blobs.filter(
+    (b) => Math.min(b.width, b.height) >= minFiducialSide && b.fillRatio >= 0.72
+  );
+  const candidateBlobs = largeBlobs.length >= 4 ? largeBlobs : blobs;
 
   if (template.fiducialMode === 'lhc_multi_anchor') {
-    // Filter candidates near left edge (x < 0.20 W) and right edge (x > 0.78 W)
-    const leftBlobs = blobs
-      .filter((b) => b.cx < W * 0.22)
+    // Filter candidates near left edge (x < 0.28 W) and right edge (x > 0.72 W)
+    const leftBlobs = candidateBlobs
+      .filter((b) => b.cx < W * 0.28)
       .sort((a, b) => a.cy - b.cy);
-    const rightBlobs = blobs
-      .filter((b) => b.cx > W * 0.76)
+    const rightBlobs = candidateBlobs
+      .filter((b) => b.cx > W * 0.72)
       .sort((a, b) => a.cy - b.cy);
 
     // Expected y-bands on full portrait photo of LHC sheet:
@@ -299,10 +311,10 @@ export function detectSheetFiducials(
   }
 
   // Standard 4-corner fiducial detection
-  const tlBlob = pickClosestBlob(blobs, W * 0.08, H * 0.08, diag * 0.22);
-  const trBlob = pickClosestBlob(blobs, W * 0.92, H * 0.08, diag * 0.22);
-  const brBlob = pickClosestBlob(blobs, W * 0.92, H * 0.92, diag * 0.22);
-  const blBlob = pickClosestBlob(blobs, W * 0.08, H * 0.92, diag * 0.22);
+  const tlBlob = pickClosestBlob(candidateBlobs, W * 0.08, H * 0.08, diag * 0.22);
+  const trBlob = pickClosestBlob(candidateBlobs, W * 0.92, H * 0.08, diag * 0.22);
+  const brBlob = pickClosestBlob(candidateBlobs, W * 0.92, H * 0.92, diag * 0.22);
+  const blBlob = pickClosestBlob(candidateBlobs, W * 0.08, H * 0.92, diag * 0.22);
 
   const found = [tlBlob, trBlob, brBlob, blBlob].filter(Boolean).length;
   return {
@@ -375,8 +387,25 @@ function classifyBubbleGroup(
   return { index: bestIdx, isMultiple: false, bestScore: best };
 }
 
-function normalizeShortAnswer(raw: string): string {
-  return raw.trim().replace(/\./g, ',').replace(/\s+/g, '');
+export function normalizeShortAnswer(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/\s+/g, '')
+    .replace(/[−–—]/g, '-')
+    .replace(/\./g, ',')
+    .replace(/^\+/, '');
+
+  if (!cleaned) return '';
+  if (cleaned.toUpperCase() === 'MULTI') return 'MULTI';
+
+  if (/^-?(?:\d+(?:,\d*)?|,\d+)$/.test(cleaned)) {
+    const num = Number(cleaned.replace(',', '.'));
+    if (Number.isFinite(num)) {
+      return Object.is(num, -0) || num === 0 ? '0' : String(num).replace('.', ',');
+    }
+  }
+
+  return cleaned;
 }
 
 export interface OmrRawReadResult {
@@ -585,6 +614,7 @@ export function readSheetFromJpeg(
 
     for (const q of template.part3.questions) {
       let value = '';
+      let hasMultipleInAnyCol = false;
       for (let col = 0; col < 4; col++) {
         const rowCandidates: { char: string; rowIdx: number }[] = [];
         if (q.minusCols.includes(col)) rowCandidates.push({ char: '-', rowIdx: 0 });
@@ -608,7 +638,16 @@ export function readSheetFromJpeg(
         }
 
         const cls = classifyBubbleGroup(scores, 0.19, 0.06);
-        if (cls.index >= 0 && !cls.isMultiple) {
+        if (cls.isMultiple) {
+          hasMultipleInAnyCol = true;
+          if (cls.index >= 0) {
+            bubbleCenters.part3[`${q.questionNumber}_${col}`] = {
+              x: pts[cls.index].x / img.width,
+              y: pts[cls.index].y / img.height,
+              r: pr / img.width,
+            };
+          }
+        } else if (cls.index >= 0) {
           const chosen = rowCandidates[cls.index];
           value += chosen.char;
           bubbleCenters.part3[`${q.questionNumber}_${col}`] = {
@@ -618,7 +657,7 @@ export function readSheetFromJpeg(
           };
         }
       }
-      part3[q.questionNumber] = value;
+      part3[q.questionNumber] = hasMultipleInAnyCol ? 'MULTI' : value;
     }
   }
 
@@ -651,9 +690,9 @@ export function gradeRawResult(
   let part1CorrectCount = 0;
 
   for (let q = 1; q <= exam.scoring.part1ActiveCount; q++) {
-    const correct = (answerKey.part1[q] || '').toUpperCase();
-    const selected = (raw.part1[q] || '').toUpperCase();
-    const isCorrect = Boolean(correct && selected === correct);
+    const correct = (answerKey.part1[q] || '').trim().toUpperCase();
+    const selected = (raw.part1[q] || '').trim().toUpperCase();
+    const isCorrect = Boolean(correct && selected !== 'MULTI' && selected === correct);
     const points = isCorrect ? exam.scoring.part1PointsPerQuestion : 0;
 
     if (isCorrect) {
@@ -699,8 +738,8 @@ export function gradeRawResult(
     let correctSubs = 0;
 
     for (const sub of subKeys) {
-      const cVal = correctObj[sub];
-      const sVal = selectedObj[sub];
+      const cVal = (correctObj[sub] || '').trim().toUpperCase() as TrueFalseValue;
+      const sVal = (selectedObj[sub] || '').trim().toUpperCase() as TrueFalseValue;
       const ok = Boolean(cVal && sVal === cVal);
       if (ok) correctSubs++;
 
@@ -718,7 +757,8 @@ export function gradeRawResult(
       }
     }
 
-    const pts = correctSubs > 0 ? exam.scoring.part2ProgressivePoints[correctSubs - 1] : 0;
+    const pts =
+      correctSubs > 0 ? Number(exam.scoring.part2ProgressivePoints?.[correctSubs - 1]) || 0 : 0;
     part2CorrectSubCount += correctSubs;
     part2Score += pts;
     part2Details.push({
@@ -738,7 +778,7 @@ export function gradeRawResult(
   for (let q = 1; q <= exam.scoring.part3ActiveCount; q++) {
     const correct = normalizeShortAnswer(answerKey.part3[q] || '');
     const selected = normalizeShortAnswer(raw.part3[q] || '');
-    const isCorrect = Boolean(correct && selected === correct);
+    const isCorrect = Boolean(correct && selected !== 'MULTI' && selected === correct);
     const points = isCorrect ? exam.scoring.part3PointsPerQuestion : 0;
 
     if (isCorrect) {

@@ -2,12 +2,33 @@ import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { Exam, GradedPaper } from '@/types';
 
-function escapeCsv(val: string | number | undefined): string {
-  const str = val === undefined ? '' : String(val);
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+function escapeCsv(val: string | number | null | undefined): string {
+  const str = val === null || val === undefined ? '' : String(val);
+  if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
+}
+
+function formatScore(val: number): string {
+  return Number.isFinite(val) ? val.toFixed(2) : '0.00';
+}
+
+function formatGradedAt(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('vi-VN');
+}
+
+function sanitizeFilenameSegment(name: string): string {
+  const cleaned = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  return cleaned || 'KyThi';
 }
 
 /**
@@ -15,6 +36,11 @@ function escapeCsv(val: string | number | undefined): string {
  * with full Vietnamese diacritics support.
  */
 export async function exportExamResultsCsv(exam: Exam, papers: GradedPaper[]): Promise<string> {
+  const baseDir = FileSystem.cacheDirectory || FileSystem.documentDirectory;
+  if (!baseDir) {
+    throw new Error('Không thể truy cập thư mục lưu trữ trên thiết bị.');
+  }
+
   const headers = [
     'STT',
     'SBD',
@@ -34,15 +60,15 @@ export async function exportExamResultsCsv(exam: Exam, papers: GradedPaper[]): P
     idx + 1,
     p.studentSbd || 'Chưa nhận diện',
     p.studentName || '',
-    p.examCode,
-    p.score.toFixed(2),
-    p.part1Score.toFixed(2),
-    p.part1CorrectCount,
-    p.part2Score.toFixed(2),
-    p.part2CorrectSubCount,
-    p.part3Score.toFixed(2),
-    p.part3CorrectCount,
-    new Date(p.gradedAt).toLocaleString('vi-VN'),
+    p.examCode || '',
+    formatScore(p.score),
+    formatScore(p.part1Score),
+    p.part1CorrectCount ?? 0,
+    formatScore(p.part2Score),
+    p.part2CorrectSubCount ?? 0,
+    formatScore(p.part3Score),
+    p.part3CorrectCount ?? 0,
+    formatGradedAt(p.gradedAt),
   ]);
 
   const bom = '\uFEFF';
@@ -52,8 +78,8 @@ export async function exportExamResultsCsv(exam: Exam, papers: GradedPaper[]): P
       .map((row) => row.map(escapeCsv).join(','))
       .join('\r\n');
 
-  const safeName = exam.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
-  const fileUri = `${FileSystem.cacheDirectory}BangDiem_${safeName}_${Date.now()}.csv`;
+  const safeName = sanitizeFilenameSegment(exam.name);
+  const fileUri = `${baseDir}BangDiem_${safeName}_${Date.now()}.csv`;
 
   await FileSystem.writeAsStringAsync(fileUri, csvContent, {
     encoding: FileSystem.EncodingType.UTF8,

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Image, LayoutChangeEvent, StyleSheet, View } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import { Image, ImageLoadEventData, NativeSyntheticEvent, StyleSheet, View } from 'react-native';
 import Svg, { Circle } from 'react-native-svg';
 import { BubbleOverlayItem } from '@/types';
 import { COLORS, RADIUS } from '@/constants/theme';
@@ -12,33 +12,67 @@ interface Props {
   showOverlays?: boolean;
 }
 
+const VB_WIDTH = 1000;
+
 export function AnnotatedSheetView({
   imageUri,
-  imageWidth = 768,
-  imageHeight = 1024,
+  imageWidth,
+  imageHeight,
   overlays,
   showOverlays = true,
 }: Props) {
-  const [boxWidth, setBoxWidth] = useState(320);
-  const aspect = imageHeight > 0 ? imageWidth / imageHeight : 0.75;
-  const boxHeight = boxWidth / aspect;
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
 
-  const onLayout = (e: LayoutChangeEvent) => {
-    const w = e.nativeEvent.layout.width;
-    if (w > 0) setBoxWidth(w);
-  };
+  useEffect(() => {
+    setNaturalSize(null);
+  }, [imageUri]);
 
   if (!imageUri) return null;
 
+  const effectiveW =
+    naturalSize && naturalSize.w > 0
+      ? naturalSize.w
+      : imageWidth && imageWidth > 0
+        ? imageWidth
+        : 768;
+  const effectiveH =
+    naturalSize && naturalSize.h > 0
+      ? naturalSize.h
+      : imageHeight && imageHeight > 0
+        ? imageHeight
+        : 1024;
+
+  const rawAspect = effectiveW / effectiveH;
+  const aspect = Math.min(2.5, Math.max(0.4, Number.isFinite(rawAspect) ? rawAspect : 0.75));
+  const vbHeight = VB_WIDTH / aspect;
+
+  const handleLoad = (e: NativeSyntheticEvent<ImageLoadEventData>) => {
+    const src = e.nativeEvent?.source;
+    if (src && src.width > 0 && src.height > 0) {
+      setNaturalSize({ w: src.width, h: src.height });
+    }
+  };
+
   return (
-    <View style={[styles.wrap, { height: boxHeight }]} onLayout={onLayout}>
-      <Image source={{ uri: imageUri }} style={styles.image} resizeMode="contain" />
+    <View style={[styles.wrap, { aspectRatio: aspect }]}>
+      <Image
+        source={{ uri: imageUri }}
+        style={styles.image}
+        resizeMode="stretch"
+        onLoad={handleLoad}
+      />
       {showOverlays && overlays.length > 0 && (
-        <Svg style={StyleSheet.absoluteFill} width={boxWidth} height={boxHeight}>
+        <Svg
+          style={StyleSheet.absoluteFill}
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${VB_WIDTH} ${vbHeight}`}
+          pointerEvents="none"
+        >
           {overlays.map((o, idx) => {
-            const cx = o.x * boxWidth;
-            const cy = o.y * boxHeight;
-            const r = Math.max(4, o.r * boxWidth * 1.15);
+            const cx = o.x * VB_WIDTH;
+            const cy = o.y * vbHeight;
+            const r = Math.max(11, o.r * VB_WIDTH * 1.15);
 
             let stroke = COLORS.success;
             let fill = 'rgba(16, 185, 129, 0.25)';
@@ -48,8 +82,14 @@ export function AnnotatedSheetView({
             } else if (o.status === 'expected') {
               stroke = COLORS.primary;
               fill = 'rgba(37, 99, 235, 0.16)';
+            } else if (o.status === 'duplicate') {
+              stroke = COLORS.warning;
+              fill = 'rgba(245, 158, 11, 0.28)';
+            } else if (o.status === 'blank') {
+              stroke = COLORS.textMuted;
+              fill = 'rgba(148, 163, 184, 0.18)';
             } else if (o.status === 'sbd') {
-              stroke = '#0EA5E9';
+              stroke = COLORS.accent;
               fill = 'rgba(14, 165, 233, 0.22)';
             }
 
@@ -60,7 +100,7 @@ export function AnnotatedSheetView({
                 cy={cy}
                 r={r}
                 stroke={stroke}
-                strokeWidth={2}
+                strokeWidth={6}
                 fill={fill}
               />
             );
@@ -76,7 +116,9 @@ const styles = StyleSheet.create({
     width: '100%',
     borderRadius: RADIUS.lg,
     overflow: 'hidden',
-    backgroundColor: '#0F172A',
+    backgroundColor: COLORS.darkBg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
   },
   image: {
     width: '100%',

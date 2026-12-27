@@ -6,7 +6,7 @@
     "orientation": "portrait",
     "scheme": "chambaitudong",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
+    "newArchEnabled": false,
     "icon": "./assets/icon.png",
     "splash": {
       "image": "./assets/splash-icon.png",
@@ -50,7 +50,8 @@
         {
           "photosPermission": "Cho phép Chấm bài tự động chọn ảnh phiếu trắc nghiệm từ thư viện."
         }
-      ]
+      ],
+      "expo-font"
     ],
     "runtimeVersion": {
       "policy": "appVersion"

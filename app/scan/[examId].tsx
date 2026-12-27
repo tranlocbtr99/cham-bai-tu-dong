@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -13,9 +13,11 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { Button, Surface } from 'react-native-paper';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
 import { addGradedPaper, loadExams, loadSettings } from '@/storage/storage';
 import { getTemplateById } from '@/omr/templates';
@@ -36,28 +38,55 @@ function base64ToUint8Array(base64: string): Uint8Array {
 export default function ScanScreen() {
   const { examId } = useLocalSearchParams<{ examId: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const cameraRef = useRef<CameraView>(null);
+  const processingRef = useRef(false);
 
   const [permission, requestPermission] = useCameraPermissions();
   const [exam, setExam] = useState<Exam | null>(null);
   const [selectedCodeIdx, setSelectedCodeIdx] = useState(0);
   const [torch, setTorch] = useState(false);
+  const [isFocused, setIsFocused] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [hapticsEnabled, setHapticsEnabled] = useState(true);
   const [gradedResult, setGradedResult] = useState<GradedPaper | null>(null);
   const [sessionCount, setSessionCount] = useState(0);
 
+  useFocusEffect(
+    useCallback(() => {
+      setIsFocused(true);
+      if (examId) {
+        loadExams().then((list) => {
+          const found = list.find((e) => e.id === examId) || null;
+          setExam(found);
+          if (found && selectedCodeIdx >= found.answerKeys.length) {
+            setSelectedCodeIdx(0);
+          }
+        });
+      }
+      loadSettings().then((s) => setHapticsEnabled(s.hapticsEnabled));
+      return () => {
+        setIsFocused(false);
+        setTorch(false);
+      };
+    }, [examId, selectedCodeIdx])
+  );
+
   useEffect(() => {
-    if (!examId) return;
-    loadExams().then((list) => {
-      setExam(list.find((e) => e.id === examId) || null);
-    });
-    loadSettings().then((s) => setHapticsEnabled(s.hapticsEnabled));
-  }, [examId]);
+    return () => {
+      setTorch(false);
+    };
+  }, []);
 
   const processImageUri = async (uri: string) => {
-    if (!exam) return;
+    if (!exam) {
+      Alert.alert('Chưa tải xong kỳ thi', 'Vui lòng chờ một giây rồi thử lại.');
+      return;
+    }
+    if (processingRef.current) return;
+    processingRef.current = true;
     setProcessing(true);
+
     try {
       const manipulated = await ImageManipulator.manipulateAsync(
         uri,
@@ -73,12 +102,12 @@ export default function ScanScreen() {
       const tpl = getTemplateById(exam.templateId);
       const { result, width, height } = readSheetFromJpeg(bytes, tpl);
 
-      // Pick answer key: prefer auto-detected examCode if template has grid, else selected pill
+      const safeIdx = Math.min(selectedCodeIdx, Math.max(0, exam.answerKeys.length - 1));
       const matchedKey =
         (result.examCode
           ? exam.answerKeys.find((k) => k.examCode === result.examCode)
           : undefined) ||
-        exam.answerKeys[selectedCodeIdx] ||
+        exam.answerKeys[safeIdx] ||
         exam.answerKeys[0];
 
       if (!matchedKey) {
@@ -106,33 +135,52 @@ export default function ScanScreen() {
           : 'Vui lòng giữ điện thoại thẳng, đủ sáng và thấy rõ các ô vuông định vị.'
       );
     } finally {
+      processingRef.current = false;
       setProcessing(false);
     }
   };
 
   const handleCapture = async () => {
-    if (!cameraRef.current || processing) return;
+    if (!cameraRef.current || processingRef.current || gradedResult) return;
+    processingRef.current = true;
+    setProcessing(true);
     try {
       const photo = await cameraRef.current.takePictureAsync({
         quality: 0.85,
         skipProcessing: false,
       });
+      processingRef.current = false;
       if (photo?.uri) {
         await processImageUri(photo.uri);
+      } else {
+        setProcessing(false);
       }
     } catch {
+      processingRef.current = false;
+      setProcessing(false);
       Alert.alert('Lỗi camera', 'Không thể chụp ảnh, vui lòng thử lại.');
     }
   };
 
   const handlePickGallery = async () => {
-    if (processing) return;
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'],
-      quality: 0.9,
-    });
-    if (!res.canceled && res.assets[0]?.uri) {
-      await processImageUri(res.assets[0].uri);
+    if (processingRef.current) return;
+    if (!exam) {
+      Alert.alert('Chưa tải xong kỳ thi', 'Vui lòng thử lại sau giây lát.');
+      return;
+    }
+    try {
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.9,
+      });
+      if (!res.canceled && res.assets?.[0]?.uri) {
+        await processImageUri(res.assets[0].uri);
+      }
+    } catch {
+      Alert.alert(
+        'Không thể mở thư viện ảnh',
+        'Vui lòng kiểm tra quyền truy cập ảnh trong Cài đặt.'
+      );
     }
   };
 
@@ -143,125 +191,162 @@ export default function ScanScreen() {
   if (!permission.granted) {
     return (
       <SafeAreaView style={styles.permissionWrap}>
-        <Ionicons name="camera-outline" size={56} color={COLORS.primary} />
+        <StatusBar style="dark" />
+        <View style={styles.permIconCircle}>
+          <Ionicons name="camera-outline" size={44} color={COLORS.primary} />
+        </View>
         <Text style={styles.permTitle}>Cần quyền truy cập Camera</Text>
         <Text style={styles.permDesc}>
-          Cho phép Chấm bài tự động sử dụng camera để quét phiếu trả lời trắc nghiệm nhanh chóng.
+          Cho phép ứng dụng sử dụng camera để quét phiếu trả lời trắc nghiệm nhanh chóng.
         </Text>
-        <TouchableOpacity style={styles.permBtn} onPress={requestPermission}>
-          <Text style={styles.permBtnText}>Cấp quyền Camera</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.permSecondary} onPress={handlePickGallery}>
-          <Text style={styles.permSecondaryText}>Hoặc chọn ảnh từ thư viện</Text>
-        </TouchableOpacity>
+        <Button
+          mode="contained"
+          onPress={requestPermission}
+          style={styles.permBtn}
+          contentStyle={styles.permBtnContent}
+          labelStyle={styles.permBtnLabel}
+        >
+          Cấp quyền Camera
+        </Button>
+        <Button mode="text" onPress={handlePickGallery} style={{ marginTop: 8 }}>
+          Hoặc chọn ảnh từ thư viện
+        </Button>
+        <Button mode="text" textColor={COLORS.textSecondary} onPress={() => router.back()}>
+          Quay lại
+        </Button>
       </SafeAreaView>
     );
   }
 
   const tpl = exam ? getTemplateById(exam.templateId) : null;
+  const torchActive = torch && isFocused && !gradedResult;
 
   return (
     <View style={styles.darkContainer}>
-      <CameraView
-        ref={cameraRef}
-        style={StyleSheet.absoluteFill}
-        facing="back"
-        enableTorch={torch}
-      />
+      <StatusBar style="light" />
+      {isFocused && (
+        <CameraView
+          ref={cameraRef}
+          style={StyleSheet.absoluteFill}
+          facing="back"
+          enableTorch={torchActive}
+        />
+      )}
 
-      {/* Top HUD */}
-      <SafeAreaView style={styles.topHud} edges={['top']}>
-        <View style={styles.topBar}>
-          <TouchableOpacity style={styles.iconCircle} onPress={() => router.back()}>
-            <Ionicons name="close" size={24} color="#FFFFFF" />
-          </TouchableOpacity>
+      {/* Structured flex overlay guarantees viewfinder never overlaps Top or Bottom HUD */}
+      <View style={styles.hudColumn} pointerEvents="box-none">
+        {/* Top HUD */}
+        <SafeAreaView style={styles.topHud} edges={['top']}>
+          <View style={styles.topBar}>
+            <TouchableOpacity
+              style={styles.iconCircle}
+              onPress={() => router.back()}
+              hitSlop={8}
+            >
+              <Ionicons name="close" size={24} color="#FFFFFF" />
+            </TouchableOpacity>
 
-          <View style={styles.hudTitleBox}>
-            <Text style={styles.hudTitle} numberOfLines={1}>
-              {tpl?.shortName || 'Chấm bài nhanh'}
-            </Text>
-            <Text style={styles.hudSub}>Đã chấm phiên này: {sessionCount} bài</Text>
+            <View style={styles.hudTitleBox}>
+              <Text style={styles.hudTitle} numberOfLines={1}>
+                {tpl?.shortName || 'Chấm bài nhanh'}
+              </Text>
+              <Text style={styles.hudSub}>Đã chấm phiên này: {sessionCount} bài</Text>
+            </View>
+
+            <TouchableOpacity
+              style={[styles.iconCircle, torchActive && styles.iconCircleActive]}
+              onPress={() => setTorch((t) => !t)}
+              hitSlop={8}
+            >
+              <Ionicons name={torchActive ? 'flash' : 'flash-outline'} size={22} color="#FFFFFF" />
+            </TouchableOpacity>
           </View>
+
+          {/* Exam Code Selector */}
+          {exam && exam.answerKeys.length > 0 ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.codeStrip}
+            >
+              <Text style={styles.codeStripLabel}>Mã đề:</Text>
+              {exam.answerKeys.map((k, idx) => {
+                const active = idx === selectedCodeIdx;
+                return (
+                  <TouchableOpacity
+                    key={k.examCode}
+                    style={[styles.codeChip, active && styles.codeChipActive]}
+                    onPress={() => setSelectedCodeIdx(idx)}
+                    activeOpacity={0.75}
+                  >
+                    {active && <Ionicons name="checkmark" size={13} color="#FFFFFF" />}
+                    <Text style={styles.codeChipText}>{k.examCode}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          ) : exam ? (
+            <TouchableOpacity
+              style={styles.noKeyBanner}
+              onPress={() => router.push({ pathname: '/exam/keys', params: { examId: exam.id } })}
+            >
+              <Ionicons name="warning-outline" size={16} color={COLORS.warning} />
+              <Text style={styles.noKeyText}>Chưa có đáp án — Nhấn để nhập đáp án</Text>
+            </TouchableOpacity>
+          ) : null}
+        </SafeAreaView>
+
+        {/* Alignment Viewfinder Guide */}
+        <View style={styles.guideContainer} pointerEvents="none">
+          <View style={styles.guideFrame}>
+            <View style={[styles.corner, styles.cornerTL]} />
+            <View style={[styles.corner, styles.cornerTR]} />
+            <View style={[styles.corner, styles.cornerBL]} />
+            <View style={[styles.corner, styles.cornerBR]} />
+            <View style={styles.guideBadge}>
+              <Text style={styles.guideBadgeText}>
+                Đưa toàn bộ phiếu vào khung • Rõ các ô vuông đen
+              </Text>
+            </View>
+          </View>
+        </View>
+
+        {/* Bottom Controls */}
+        <SafeAreaView style={styles.bottomHud} edges={['bottom']}>
+          <TouchableOpacity
+            style={[styles.sideBtn, processing && styles.sideBtnDisabled]}
+            onPress={handlePickGallery}
+            disabled={processing}
+          >
+            <Ionicons name="images-outline" size={24} color="#FFFFFF" />
+            <Text style={styles.sideBtnLabel}>Thư viện</Text>
+          </TouchableOpacity>
 
           <TouchableOpacity
-            style={[styles.iconCircle, torch && styles.iconCircleActive]}
-            onPress={() => setTorch((t) => !t)}
+            style={styles.shutterOuter}
+            onPress={handleCapture}
+            disabled={processing}
+            activeOpacity={0.8}
           >
-            <Ionicons name={torch ? 'flash' : 'flash-outline'} size={22} color="#FFFFFF" />
+            <View style={styles.shutterInner}>
+              {processing ? (
+                <ActivityIndicator color={COLORS.primary} size="large" />
+              ) : (
+                <Ionicons name="scan" size={30} color={COLORS.primary} />
+              )}
+            </View>
           </TouchableOpacity>
-        </View>
 
-        {/* Quick Exam Code Selector (important for LHC handwritten Mã đề) */}
-        {exam && exam.answerKeys.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.codeStrip}
+          <TouchableOpacity
+            style={[styles.sideBtn, processing && styles.sideBtnDisabled]}
+            onPress={() => exam && router.push(`/exam/${exam.id}`)}
+            disabled={processing}
           >
-            <Text style={styles.codeStripLabel}>Mã đề:</Text>
-            {exam.answerKeys.map((k, idx) => {
-              const active = idx === selectedCodeIdx;
-              return (
-                <TouchableOpacity
-                  key={k.examCode}
-                  style={[styles.codeChip, active && styles.codeChipActive]}
-                  onPress={() => setSelectedCodeIdx(idx)}
-                >
-                  <Text style={[styles.codeChipText, active && styles.codeChipTextActive]}>
-                    {k.examCode}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-        )}
-      </SafeAreaView>
-
-      {/* Alignment Viewfinder Guide */}
-      <View style={styles.guideOverlay} pointerEvents="none">
-        <View style={styles.guideFrame}>
-          <View style={[styles.corner, styles.cornerTL]} />
-          <View style={[styles.corner, styles.cornerTR]} />
-          <View style={[styles.corner, styles.cornerBL]} />
-          <View style={[styles.corner, styles.cornerBR]} />
-          <View style={styles.guideBadge}>
-            <Text style={styles.guideBadgeText}>
-              Đưa toàn bộ phiếu vào khung • Thấy rõ các ô vuông đen
-            </Text>
-          </View>
-        </View>
+            <Ionicons name="list-outline" size={24} color="#FFFFFF" />
+            <Text style={styles.sideBtnLabel}>Bảng điểm</Text>
+          </TouchableOpacity>
+        </SafeAreaView>
       </View>
-
-      {/* Bottom Controls */}
-      <SafeAreaView style={styles.bottomHud} edges={['bottom']}>
-        <TouchableOpacity style={styles.galleryBtn} onPress={handlePickGallery}>
-          <Ionicons name="images-outline" size={24} color="#FFFFFF" />
-          <Text style={styles.galleryLabel}>Thư viện</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.shutterOuter}
-          onPress={handleCapture}
-          disabled={processing}
-          activeOpacity={0.8}
-        >
-          <View style={styles.shutterInner}>
-            {processing ? (
-              <ActivityIndicator color={COLORS.primary} size="large" />
-            ) : (
-              <Ionicons name="scan" size={30} color={COLORS.primary} />
-            )}
-          </View>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={styles.galleryBtn}
-          onPress={() => exam && router.push(`/exam/${exam.id}`)}
-        >
-          <Ionicons name="list-outline" size={24} color="#FFFFFF" />
-          <Text style={styles.galleryLabel}>Bảng điểm</Text>
-        </TouchableOpacity>
-      </SafeAreaView>
 
       {/* Instant Graded Result Modal */}
       <Modal
@@ -271,85 +356,105 @@ export default function ScanScreen() {
         onRequestClose={() => setGradedResult(null)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.resultSheet}>
+          <Surface style={styles.resultSheet} elevation={4}>
+            <View style={styles.dragHandle} />
             {gradedResult && (
-              <ScrollView contentContainerStyle={styles.resultScroll}>
-                <View style={styles.resultTop}>
-                  <View>
-                    <Text style={styles.resultLabel}>KẾT QUẢ CHẤM NHANH</Text>
-                    <Text style={styles.resultSbd}>
-                      SBD: {gradedResult.studentSbd || 'Chưa nhận diện'} • Mã đề{' '}
-                      {gradedResult.examCode}
-                    </Text>
+              <>
+                <ScrollView
+                  contentContainerStyle={styles.resultScroll}
+                  showsVerticalScrollIndicator={false}
+                >
+                  <View style={styles.resultTop}>
+                    <View style={{ flex: 1, marginRight: 10 }}>
+                      <Text style={styles.resultLabel}>KẾT QUẢ CHẤM NHANH</Text>
+                      <Text style={styles.resultSbd} numberOfLines={1}>
+                        SBD: {gradedResult.studentSbd || 'Chưa nhận diện'} • Mã{' '}
+                        {gradedResult.examCode}
+                      </Text>
+                    </View>
+                    <View style={styles.bigScorePill}>
+                      <Text style={styles.bigScoreText}>{gradedResult.score.toFixed(2)}</Text>
+                      <Text style={styles.bigScoreMax}>/{gradedResult.maxScore}</Text>
+                    </View>
                   </View>
-                  <View style={styles.bigScorePill}>
-                    <Text style={styles.bigScoreText}>{gradedResult.score.toFixed(2)}</Text>
-                    <Text style={styles.bigScoreMax}>/{gradedResult.maxScore}</Text>
-                  </View>
-                </View>
 
-                <View style={styles.breakdownRow}>
-                  <View style={styles.breakItem}>
-                    <Text style={styles.breakLabel}>Phần I</Text>
-                    <Text style={styles.breakVal}>{gradedResult.part1Score}đ</Text>
-                    <Text style={styles.breakSub}>{gradedResult.part1CorrectCount} đúng</Text>
+                  <View style={styles.breakdownRow}>
+                    <View style={styles.breakItem}>
+                      <Text style={styles.breakLabel}>Phần I</Text>
+                      <Text style={styles.breakVal}>{gradedResult.part1Score}đ</Text>
+                      <Text style={styles.breakSub}>{gradedResult.part1CorrectCount} đúng</Text>
+                    </View>
+                    <View style={styles.breakItem}>
+                      <Text style={styles.breakLabel}>Phần II</Text>
+                      <Text style={styles.breakVal}>{gradedResult.part2Score}đ</Text>
+                      <Text style={styles.breakSub}>
+                        {gradedResult.part2CorrectSubCount} ý đúng
+                      </Text>
+                    </View>
+                    <View style={styles.breakItem}>
+                      <Text style={styles.breakLabel}>Phần III</Text>
+                      <Text style={styles.breakVal}>{gradedResult.part3Score}đ</Text>
+                      <Text style={styles.breakSub}>{gradedResult.part3CorrectCount} đúng</Text>
+                    </View>
                   </View>
-                  <View style={styles.breakItem}>
-                    <Text style={styles.breakLabel}>Phần II</Text>
-                    <Text style={styles.breakVal}>{gradedResult.part2Score}đ</Text>
-                    <Text style={styles.breakSub}>{gradedResult.part2CorrectSubCount} ý đúng</Text>
-                  </View>
-                  <View style={styles.breakItem}>
-                    <Text style={styles.breakLabel}>Phần III</Text>
-                    <Text style={styles.breakVal}>{gradedResult.part3Score}đ</Text>
-                    <Text style={styles.breakSub}>{gradedResult.part3CorrectCount} đúng</Text>
-                  </View>
-                </View>
 
-                <AnnotatedSheetView
-                  imageUri={gradedResult.imageUri}
-                  imageWidth={gradedResult.imageWidth}
-                  imageHeight={gradedResult.imageHeight}
-                  overlays={gradedResult.overlays}
-                />
+                  <AnnotatedSheetView
+                    imageUri={gradedResult.imageUri}
+                    imageWidth={gradedResult.imageWidth}
+                    imageHeight={gradedResult.imageHeight}
+                    overlays={gradedResult.overlays}
+                  />
 
-                <View style={styles.legendRow}>
-                  <View style={styles.legendItem}>
-                    <View style={[styles.legendDot, { backgroundColor: COLORS.success }]} />
-                    <Text style={styles.legendText}>Đúng</Text>
+                  <View style={styles.legendRow}>
+                    <View style={styles.legendItem}>
+                      <View style={[styles.legendDot, { backgroundColor: COLORS.success }]} />
+                      <Text style={styles.legendText}>Đúng</Text>
+                    </View>
+                    <View style={styles.legendItem}>
+                      <View style={[styles.legendDot, { backgroundColor: COLORS.danger }]} />
+                      <Text style={styles.legendText}>Sai</Text>
+                    </View>
+                    <View style={styles.legendItem}>
+                      <View style={[styles.legendDot, { backgroundColor: COLORS.primary }]} />
+                      <Text style={styles.legendText}>Đáp án đúng</Text>
+                    </View>
                   </View>
-                  <View style={styles.legendItem}>
-                    <View style={[styles.legendDot, { backgroundColor: COLORS.danger }]} />
-                    <Text style={styles.legendText}>Sai</Text>
-                  </View>
-                  <View style={styles.legendItem}>
-                    <View style={[styles.legendDot, { backgroundColor: COLORS.primary }]} />
-                    <Text style={styles.legendText}>Đáp án đúng</Text>
-                  </View>
-                </View>
+                </ScrollView>
 
-                <View style={styles.modalActions}>
-                  <TouchableOpacity
-                    style={styles.detailBtn}
+                {/* Sticky modal footer ensures one-thumb next scan */}
+                <View
+                  style={[
+                    styles.modalFooter,
+                    { paddingBottom: Math.max(insets.bottom, SPACING.md) },
+                  ]}
+                >
+                  <Button
+                    mode="outlined"
                     onPress={() => {
                       const pid = gradedResult.id;
                       setGradedResult(null);
                       router.push(`/paper/${pid}`);
                     }}
+                    style={styles.detailBtn}
+                    contentStyle={styles.modalBtnContent}
+                    labelStyle={styles.modalBtnLabel}
                   >
-                    <Text style={styles.detailBtnText}>Xem chi tiết</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.nextBtn}
+                    Chi tiết
+                  </Button>
+                  <Button
+                    mode="contained"
                     onPress={() => setGradedResult(null)}
+                    style={styles.nextBtn}
+                    contentStyle={styles.modalBtnContent}
+                    labelStyle={styles.modalBtnLabel}
+                    icon={({ size, color }) => <Ionicons name="camera" size={size} color={color} />}
                   >
-                    <Ionicons name="camera" size={18} color="#FFFFFF" />
-                    <Text style={styles.nextBtnText}>Chấm bài tiếp</Text>
-                  </TouchableOpacity>
+                    Chấm bài tiếp
+                  </Button>
                 </View>
-              </ScrollView>
+              </>
             )}
-          </View>
+          </Surface>
         </View>
       </Modal>
     </View>
@@ -358,6 +463,7 @@ export default function ScanScreen() {
 
 const styles = StyleSheet.create({
   darkContainer: { flex: 1, backgroundColor: '#000000' },
+  hudColumn: { flex: 1, justifyContent: 'space-between' },
   permissionWrap: {
     flex: 1,
     backgroundColor: COLORS.bg,
@@ -365,25 +471,27 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 28,
   },
-  permTitle: { fontSize: 20, fontWeight: '800', color: COLORS.text, marginTop: 14 },
-  permDesc: { fontSize: 14, color: COLORS.textSecondary, textAlign: 'center', marginTop: 8 },
-  permBtn: {
-    marginTop: 22,
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 24,
-    paddingVertical: 13,
-    borderRadius: RADIUS.lg,
+  permIconCircle: {
+    width: 84,
+    height: 84,
+    borderRadius: 42,
+    backgroundColor: COLORS.primarySoft,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  permBtnText: { color: '#FFFFFF', fontWeight: '800', fontSize: 15 },
-  permSecondary: { marginTop: 14, padding: 10 },
-  permSecondaryText: { color: COLORS.primary, fontWeight: '700', fontSize: 14 },
+  permTitle: { fontSize: 20, fontWeight: '800', color: COLORS.text, marginTop: 16 },
+  permDesc: {
+    fontSize: 14,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+    marginTop: 8,
+    lineHeight: 20,
+  },
+  permBtn: { marginTop: 22, borderRadius: RADIUS.lg, minWidth: 200 },
+  permBtnContent: { height: 48 },
+  permBtnLabel: { fontSize: 15, fontWeight: '800' },
   topHud: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    zIndex: 10,
-    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    backgroundColor: 'rgba(15, 23, 42, 0.62)',
     paddingBottom: 10,
   },
   topBar: {
@@ -413,20 +521,40 @@ const styles = StyleSheet.create({
   },
   codeStripLabel: { color: '#E2E8F0', fontSize: 12, fontWeight: '700' },
   codeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
     paddingHorizontal: 12,
     paddingVertical: 5,
     borderRadius: RADIUS.full,
     backgroundColor: 'rgba(255,255,255,0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
   },
-  codeChipActive: { backgroundColor: COLORS.success },
+  codeChipActive: {
+    backgroundColor: COLORS.success,
+    borderColor: COLORS.success,
+  },
   codeChipText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
-  codeChipTextActive: { color: '#FFFFFF' },
-  guideOverlay: {
-    ...StyleSheet.absoluteFillObject,
+  noKeyBanner: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
+    marginTop: 8,
+    marginHorizontal: SPACING.lg,
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+    borderRadius: RADIUS.full,
+    backgroundColor: 'rgba(245, 158, 11, 0.22)',
+  },
+  noKeyText: { color: '#FEF3C7', fontSize: 12, fontWeight: '700' },
+  guideContainer: {
+    flex: 1,
     paddingHorizontal: 20,
-    paddingVertical: 118,
+    paddingVertical: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   guideFrame: {
     width: '100%',
@@ -445,10 +573,34 @@ const styles = StyleSheet.create({
     borderColor: '#38BDF8',
     borderWidth: 4,
   },
-  cornerTL: { top: -2, left: -2, borderRightWidth: 0, borderBottomWidth: 0, borderTopLeftRadius: 14 },
-  cornerTR: { top: -2, right: -2, borderLeftWidth: 0, borderBottomWidth: 0, borderTopRightRadius: 14 },
-  cornerBL: { bottom: -2, left: -2, borderRightWidth: 0, borderTopWidth: 0, borderBottomLeftRadius: 14 },
-  cornerBR: { bottom: -2, right: -2, borderLeftWidth: 0, borderTopWidth: 0, borderBottomRightRadius: 14 },
+  cornerTL: {
+    top: -2,
+    left: -2,
+    borderRightWidth: 0,
+    borderBottomWidth: 0,
+    borderTopLeftRadius: 14,
+  },
+  cornerTR: {
+    top: -2,
+    right: -2,
+    borderLeftWidth: 0,
+    borderBottomWidth: 0,
+    borderTopRightRadius: 14,
+  },
+  cornerBL: {
+    bottom: -2,
+    left: -2,
+    borderRightWidth: 0,
+    borderTopWidth: 0,
+    borderBottomLeftRadius: 14,
+  },
+  cornerBR: {
+    bottom: -2,
+    right: -2,
+    borderLeftWidth: 0,
+    borderTopWidth: 0,
+    borderBottomRightRadius: 14,
+  },
   guideBadge: {
     backgroundColor: 'rgba(15, 23, 42, 0.72)',
     paddingHorizontal: 12,
@@ -457,18 +609,16 @@ const styles = StyleSheet.create({
   },
   guideBadgeText: { color: '#F8FAFC', fontSize: 12, fontWeight: '600' },
   bottomHud: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingVertical: 16,
-    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    paddingTop: 14,
+    paddingBottom: 14,
+    backgroundColor: 'rgba(15, 23, 42, 0.75)',
   },
-  galleryBtn: { alignItems: 'center', gap: 4, width: 72 },
-  galleryLabel: { color: '#FFFFFF', fontSize: 12, fontWeight: '600' },
+  sideBtn: { alignItems: 'center', gap: 4, width: 76 },
+  sideBtnDisabled: { opacity: 0.45 },
+  sideBtnLabel: { color: '#FFFFFF', fontSize: 12, fontWeight: '600' },
   shutterOuter: {
     width: 76,
     height: 76,
@@ -496,8 +646,18 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     maxHeight: '90%',
+    overflow: 'hidden',
   },
-  resultScroll: { padding: SPACING.xl, gap: 14, paddingBottom: 32 },
+  dragHandle: {
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: COLORS.border,
+    alignSelf: 'center',
+    marginTop: 10,
+    marginBottom: 4,
+  },
+  resultScroll: { paddingHorizontal: SPACING.xl, paddingTop: SPACING.md, paddingBottom: 16, gap: 14 },
   resultTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -532,25 +692,17 @@ const styles = StyleSheet.create({
   legendItem: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   legendDot: { width: 10, height: 10, borderRadius: 5 },
   legendText: { fontSize: 12, color: COLORS.textSecondary, fontWeight: '600' },
-  modalActions: { flexDirection: 'row', gap: 10, marginTop: 4 },
-  detailBtn: {
-    flex: 1,
-    paddingVertical: 13,
-    borderRadius: RADIUS.md,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    alignItems: 'center',
-  },
-  detailBtnText: { fontSize: 14, fontWeight: '700', color: COLORS.text },
-  nextBtn: {
-    flex: 1.4,
+  modalFooter: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    paddingVertical: 13,
-    borderRadius: RADIUS.md,
-    backgroundColor: COLORS.primary,
+    gap: 10,
+    paddingHorizontal: SPACING.xl,
+    paddingTop: SPACING.md,
+    borderTopWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.surface,
   },
-  nextBtnText: { fontSize: 14, fontWeight: '800', color: '#FFFFFF' },
+  detailBtn: { flex: 1, borderRadius: RADIUS.md },
+  nextBtn: { flex: 1.5, borderRadius: RADIUS.md },
+  modalBtnContent: { height: 46 },
+  modalBtnLabel: { fontSize: 14, fontWeight: '800' },
 });

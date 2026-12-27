@@ -213,7 +213,7 @@ export const SHEET_TEMPLATES: SheetTemplate[] = [
       enabled: true,
       totalQuestions: 8,
       progressivePoints: [0.1, 0.25, 0.5, 1.0],
-      questions: buildLhcPart2Questions().map((q) => ({ ...q, originY: 0.61 })),
+      questions: buildLhcPart2Questions().map((q) => ({ ...q, originY: 0.61, stepY: 0.024 })),
     },
     part3: {
       enabled: true,
@@ -264,6 +264,7 @@ export const SHEET_TEMPLATES: SheetTemplate[] = [
           ...q,
           originX: 0.10 + idx * 0.22,
           originY: 0.60,
+          stepY: 0.025,
         })),
     },
     part3: {

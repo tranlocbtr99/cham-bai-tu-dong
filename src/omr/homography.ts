@@ -74,9 +74,27 @@ export function computeHomography(
   }
 
   const h = solveLinearSystem8(A, b);
-  if (!h) return null;
+  if (!h || h.some((v) => !Number.isFinite(v))) return null;
 
   return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+}
+
+/**
+ * Checks whether 4 points [tl, tr, br, bl] form a non-degenerate convex quadrilateral
+ * with consistent positive orientation in image coordinates (x right, y down).
+ */
+function isValidConvexQuad(tl: Point2D, tr: Point2D, br: Point2D, bl: Point2D): boolean {
+  const pts = [tl, tr, br, bl];
+  for (let i = 0; i < 4; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % 4];
+    const c = pts[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (!Number.isFinite(cross) || cross <= 1e-3) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -101,6 +119,7 @@ export function homographyFromUnitSquare(
   br: Point2D,
   bl: Point2D
 ): HomographyMatrix | null {
+  if (!isValidConvexQuad(tl, tr, br, bl)) return null;
   return computeHomography(
     [
       { x: 0, y: 0 },

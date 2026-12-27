@@ -1,24 +1,48 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { COLORS, RADIUS, SHADOWS, SPACING } from '@/constants/theme';
+import { Button, Chip, Divider, RadioButton, Surface, TextInput } from 'react-native-paper';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { COLORS, RADIUS, SPACING } from '@/constants/theme';
 import { getTemplateById, SHEET_TEMPLATES } from '@/omr/templates';
 import { upsertExam } from '@/storage/storage';
 import { Exam } from '@/types';
 
+function parseDecimal(raw: string, fallback: number): number {
+  const normalized = raw.trim().replace(',', '.');
+  if (!normalized) return fallback;
+  const val = parseFloat(normalized);
+  return Number.isFinite(val) && val >= 0 ? val : fallback;
+}
+
+function getDefaultCounts(templateId: string) {
+  const tpl = getTemplateById(templateId);
+  if (tpl.id === 'lhc-thpt-40-8-6') {
+    return { p1: 12, p2: 4, p3: 6 };
+  }
+  return {
+    p1: tpl.part1.totalQuestions,
+    p2: tpl.part2.totalQuestions,
+    p3: tpl.part3.totalQuestions,
+  };
+}
+
 export default function CreateExamScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const params = useLocalSearchParams<{ templateId?: string }>();
   const initialTpl = getTemplateById(params.templateId || 'lhc-thpt-40-8-6');
+  const initialCounts = getDefaultCounts(initialTpl.id);
 
   const [name, setName] = useState('');
   const [subject, setSubject] = useState('Toán học');
@@ -27,303 +51,369 @@ export default function CreateExamScreen() {
 
   const tpl = getTemplateById(templateId);
 
-  const [p1Count, setP1Count] = useState(
-    String(tpl.id === 'lhc-thpt-40-8-6' ? 12 : tpl.part1.totalQuestions)
-  );
+  const [p1Count, setP1Count] = useState(String(initialCounts.p1));
   const [p1Pts, setP1Pts] = useState(String(tpl.part1.defaultPointsPerQuestion));
-  const [p2Count, setP2Count] = useState(
-    String(tpl.id === 'lhc-thpt-40-8-6' ? 4 : tpl.part2.totalQuestions)
-  );
-  const [p3Count, setP3Count] = useState(
-    String(tpl.id === 'lhc-thpt-40-8-6' ? 6 : tpl.part3.totalQuestions)
-  );
+  const [p2Count, setP2Count] = useState(String(initialCounts.p2));
+  const [p3Count, setP3Count] = useState(String(initialCounts.p3));
   const [p3Pts, setP3Pts] = useState(String(tpl.part3.defaultPointsPerQuestion));
   const [defaultExamCode, setDefaultExamCode] = useState('440');
+  const [submitting, setSubmitting] = useState(false);
 
   const handleSelectTemplate = (id: string) => {
     const next = getTemplateById(id);
+    const counts = getDefaultCounts(id);
     setTemplateId(id);
-    setP1Count(String(next.part1.totalQuestions));
+    setP1Count(String(counts.p1));
     setP1Pts(String(next.part1.defaultPointsPerQuestion));
-    setP2Count(String(next.part2.totalQuestions));
-    setP3Count(String(next.part3.totalQuestions));
+    setP2Count(String(counts.p2));
+    setP3Count(String(counts.p3));
     setP3Pts(String(next.part3.defaultPointsPerQuestion));
   };
 
+  const scorePreview = useMemo(() => {
+    const c1 = tpl.part1.enabled
+      ? Math.min(tpl.part1.totalQuestions, Math.max(0, parseInt(p1Count, 10) || 0))
+      : 0;
+    const c2 = tpl.part2.enabled
+      ? Math.min(tpl.part2.totalQuestions, Math.max(0, parseInt(p2Count, 10) || 0))
+      : 0;
+    const c3 = tpl.part3.enabled
+      ? Math.min(tpl.part3.totalQuestions, Math.max(0, parseInt(p3Count, 10) || 0))
+      : 0;
+    const pts1 = parseDecimal(p1Pts, tpl.part1.defaultPointsPerQuestion);
+    const pts3 = parseDecimal(p3Pts, tpl.part3.defaultPointsPerQuestion);
+    const maxScore = Math.round((c1 * pts1 + c2 * 1.0 + c3 * pts3) * 100) / 100;
+    return { c1, c2, c3, pts1, pts3, maxScore, totalQuestions: c1 + c2 + c3 };
+  }, [tpl, p1Count, p1Pts, p2Count, p3Count, p3Pts]);
+
   const handleCreate = async () => {
+    if (submitting) return;
     if (!name.trim()) {
       Alert.alert('Thiếu tên kỳ thi', 'Vui lòng nhập tên kỳ thi (ví dụ: Kiểm tra giữa kỳ I).');
       return;
     }
+    if (scorePreview.totalQuestions <= 0) {
+      Alert.alert('Chưa có câu hỏi', 'Vui lòng nhập ít nhất 1 câu hỏi cho một trong các phần.');
+      return;
+    }
 
-    const now = new Date().toISOString();
-    const part1ActiveCount = tpl.part1.enabled
-      ? Math.min(tpl.part1.totalQuestions, Math.max(0, parseInt(p1Count, 10) || 0))
-      : 0;
-    const part2ActiveCount = tpl.part2.enabled
-      ? Math.min(tpl.part2.totalQuestions, Math.max(0, parseInt(p2Count, 10) || 0))
-      : 0;
-    const part3ActiveCount = tpl.part3.enabled
-      ? Math.min(tpl.part3.totalQuestions, Math.max(0, parseInt(p3Count, 10) || 0))
-      : 0;
-
-    const part1PointsPerQuestion = parseFloat(p1Pts) || 0.25;
-    const part3PointsPerQuestion = parseFloat(p3Pts) || 0.5;
-    const maxScore =
-      Math.round(
-        (part1ActiveCount * part1PointsPerQuestion +
-          part2ActiveCount * 1.0 +
-          part3ActiveCount * part3PointsPerQuestion) *
-          100
-      ) / 100;
-
-    const newExam: Exam = {
-      id: `exam-${Date.now()}`,
-      name: name.trim(),
-      subject: subject.trim() || 'Chung',
-      className: className.trim(),
-      date: new Date().toLocaleDateString('vi-VN'),
-      templateId: tpl.id,
-      scoring: {
-        part1PointsPerQuestion,
-        part1ActiveCount,
-        part2ProgressivePoints: tpl.part2.progressivePoints,
-        part2ActiveCount,
-        part3PointsPerQuestion,
-        part3ActiveCount,
-        maxScore: maxScore > 0 ? maxScore : 10,
-      },
-      answerKeys: [
-        {
-          examCode: defaultExamCode.trim() || '101',
-          part1: {},
-          part2: {},
-          part3: {},
+    setSubmitting(true);
+    try {
+      const now = new Date().toISOString();
+      const newExam: Exam = {
+        id: `exam-${Date.now()}`,
+        name: name.trim(),
+        subject: subject.trim() || 'Chung',
+        className: className.trim(),
+        date: new Date().toLocaleDateString('vi-VN'),
+        templateId: tpl.id,
+        scoring: {
+          part1PointsPerQuestion: scorePreview.pts1,
+          part1ActiveCount: scorePreview.c1,
+          part2ProgressivePoints: tpl.part2.progressivePoints,
+          part2ActiveCount: scorePreview.c2,
+          part3PointsPerQuestion: scorePreview.pts3,
+          part3ActiveCount: scorePreview.c3,
+          maxScore: scorePreview.maxScore > 0 ? scorePreview.maxScore : 10,
         },
-      ],
-      createdAt: now,
-      updatedAt: now,
-    };
+        answerKeys: [
+          {
+            examCode: defaultExamCode.trim() || '101',
+            part1: {},
+            part2: {},
+            part3: {},
+          },
+        ],
+        createdAt: now,
+        updatedAt: now,
+      };
 
-    await upsertExam(newExam);
-    router.replace({ pathname: '/exam/keys', params: { examId: newExam.id } });
+      await upsertExam(newExam);
+      router.replace({ pathname: '/exam/keys', params: { examId: newExam.id } });
+    } catch (err) {
+      Alert.alert('Không thể tạo kỳ thi', err instanceof Error ? err.message : 'Vui lòng thử lại.');
+      setSubmitting(false);
+    }
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>1. Thông tin kỳ thi</Text>
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 80}
+    >
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={[
+          styles.content,
+          { paddingBottom: Math.max(insets.bottom, 20) + 24 },
+        ]}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <Surface style={styles.card} elevation={1}>
+          <Text style={styles.sectionTitle}>1. Thông tin kỳ thi</Text>
 
-        <Text style={styles.label}>Tên kỳ thi *</Text>
-        <TextInput
-          style={styles.input}
-          value={name}
-          onChangeText={setName}
-          placeholder="VD: Kiểm tra cuối kỳ I - Toán 11"
-        />
+          <TextInput
+            mode="outlined"
+            label="Tên kỳ thi *"
+            value={name}
+            onChangeText={setName}
+            placeholder="VD: Kiểm tra cuối kỳ I - Toán 11"
+            returnKeyType="next"
+            style={styles.paperInput}
+            outlineStyle={styles.inputOutline}
+          />
 
-        <View style={styles.row2}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.label}>Môn học</Text>
+          <View style={styles.row2}>
             <TextInput
-              style={styles.input}
+              mode="outlined"
+              label="Môn học"
               value={subject}
               onChangeText={setSubject}
               placeholder="Toán, Lý, Hóa..."
+              style={[styles.paperInput, { flex: 1 }]}
+              outlineStyle={styles.inputOutline}
             />
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.label}>Lớp / Khối</Text>
             <TextInput
-              style={styles.input}
+              mode="outlined"
+              label="Lớp / Khối"
               value={className}
               onChangeText={setClassName}
               placeholder="11A1, Khối 12..."
+              style={[styles.paperInput, { flex: 1 }]}
+              outlineStyle={styles.inputOutline}
             />
           </View>
-        </View>
 
-        <Text style={styles.label}>Mã đề đầu tiên</Text>
-        <TextInput
-          style={styles.input}
-          value={defaultExamCode}
-          onChangeText={setDefaultExamCode}
-          placeholder="440"
-          keyboardType="number-pad"
-        />
-      </View>
+          <TextInput
+            mode="outlined"
+            label="Mã đề đầu tiên"
+            value={defaultExamCode}
+            onChangeText={setDefaultExamCode}
+            placeholder="440"
+            keyboardType="number-pad"
+            maxLength={6}
+            style={styles.paperInput}
+            outlineStyle={styles.inputOutline}
+          />
+        </Surface>
 
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>2. Chọn mẫu phiếu trả lời</Text>
-        <View style={styles.templateList}>
-          {SHEET_TEMPLATES.map((t) => {
-            const active = t.id === templateId;
-            return (
-              <TouchableOpacity
-                key={t.id}
-                style={[styles.tplItem, active && styles.tplItemActive]}
-                onPress={() => handleSelectTemplate(t.id)}
-              >
-                <View style={{ flex: 1 }}>
-                  <View style={styles.tplTitleRow}>
-                    <Text style={[styles.tplName, active && styles.tplNameActive]}>
-                      {t.shortName}
+        <Surface style={styles.card} elevation={1}>
+          <Text style={styles.sectionTitle}>2. Chọn mẫu phiếu</Text>
+          <View style={styles.templateList}>
+            {SHEET_TEMPLATES.map((t) => {
+              const active = t.id === templateId;
+              return (
+                <TouchableOpacity
+                  key={t.id}
+                  style={[styles.tplItem, active && styles.tplItemActive]}
+                  onPress={() => handleSelectTemplate(t.id)}
+                  activeOpacity={0.75}
+                >
+                  <View style={{ flex: 1 }}>
+                    <View style={styles.tplTitleRow}>
+                      <Text style={[styles.tplName, active && styles.tplNameActive]}>
+                        {t.shortName}
+                      </Text>
+                      {t.featured && (
+                        <Chip
+                          compact
+                          style={styles.defaultChip}
+                          textStyle={styles.defaultChipText}
+                        >
+                          Mặc định
+                        </Chip>
+                      )}
+                    </View>
+                    <Text style={styles.tplSub} numberOfLines={1}>
+                      {t.name}
                     </Text>
-                    {t.featured && (
-                      <View style={styles.starBadge}>
-                        <Text style={styles.starBadgeText}>Lê Hoàng Chiếu</Text>
-                      </View>
-                    )}
                   </View>
-                  <Text style={styles.tplSub} numberOfLines={1}>
-                    {t.name}
-                  </Text>
-                </View>
-                <Ionicons
-                  name={active ? 'radio-button-on' : 'radio-button-off'}
-                  size={22}
-                  color={active ? COLORS.primary : COLORS.textMuted}
+                  <RadioButton
+                    value={t.id}
+                    status={active ? 'checked' : 'unchecked'}
+                    onPress={() => handleSelectTemplate(t.id)}
+                    color={COLORS.primary}
+                  />
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        </Surface>
+
+        <Surface style={styles.card} elevation={1}>
+          <View style={styles.sectionHeaderRow}>
+            <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>3. Số câu & thang điểm</Text>
+            <Chip
+              compact
+              style={scorePreview.maxScore === 10 ? styles.totalChipOk : styles.totalChipWarn}
+              textStyle={
+                scorePreview.maxScore === 10 ? styles.totalChipTextOk : styles.totalChipTextWarn
+              }
+            >
+              Tổng: {scorePreview.maxScore.toFixed(2)}đ
+            </Chip>
+          </View>
+
+          {tpl.part1.enabled && (
+            <View style={styles.partGroup}>
+              <Text style={styles.partGroupTitle}>Phần I — Trắc nghiệm ABCD</Text>
+              <View style={styles.row2}>
+                <TextInput
+                  mode="outlined"
+                  dense
+                  label={`Số câu (tối đa ${tpl.part1.totalQuestions})`}
+                  value={p1Count}
+                  onChangeText={setP1Count}
+                  keyboardType="number-pad"
+                  style={[styles.paperInput, { flex: 1 }]}
+                  outlineStyle={styles.inputOutline}
                 />
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      </View>
-
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>3. Cấu hình số câu & thang điểm</Text>
-        {tpl.part1.enabled && (
-          <View style={styles.row2}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Phần I - Số câu ABCD (tối đa {tpl.part1.totalQuestions})</Text>
-              <TextInput
-                style={styles.input}
-                value={p1Count}
-                onChangeText={setP1Count}
-                keyboardType="number-pad"
-              />
+                <TextInput
+                  mode="outlined"
+                  dense
+                  label="Điểm / câu"
+                  value={p1Pts}
+                  onChangeText={setP1Pts}
+                  keyboardType="decimal-pad"
+                  style={[styles.paperInput, { flex: 1 }]}
+                  outlineStyle={styles.inputOutline}
+                />
+              </View>
             </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Điểm / câu</Text>
-              <TextInput
-                style={styles.input}
-                value={p1Pts}
-                onChangeText={setP1Pts}
-                keyboardType="decimal-pad"
-              />
-            </View>
-          </View>
-        )}
+          )}
 
-        {tpl.part2.enabled && (
-          <View style={{ marginTop: 10 }}>
-            <Text style={styles.label}>
-              Phần II - Số câu Đúng/Sai (tối đa {tpl.part2.totalQuestions})
-            </Text>
-            <TextInput
-              style={styles.input}
-              value={p2Count}
-              onChangeText={setP2Count}
-              keyboardType="number-pad"
-            />
-            <Text style={styles.hint}>
-              Thang điểm lũy tiến chuẩn Bộ GD&ĐT: đúng 1 ý = 0.1đ • 2 ý = 0.25đ • 3 ý = 0.5đ • 4 ý = 1.0đ
-            </Text>
-          </View>
-        )}
+          {tpl.part2.enabled && (
+            <>
+              <Divider style={styles.divider} />
+              <View style={styles.partGroup}>
+                <Text style={styles.partGroupTitle}>Phần II — Đúng / Sai</Text>
+                <TextInput
+                  mode="outlined"
+                  dense
+                  label={`Số câu (tối đa ${tpl.part2.totalQuestions})`}
+                  value={p2Count}
+                  onChangeText={setP2Count}
+                  keyboardType="number-pad"
+                  style={styles.paperInput}
+                  outlineStyle={styles.inputOutline}
+                />
+                <Text style={styles.hint}>
+                  Chuẩn Bộ GD&ĐT: 1 ý = 0.1đ • 2 ý = 0.25đ • 3 ý = 0.5đ • 4 ý = 1.0đ
+                </Text>
+              </View>
+            </>
+          )}
 
-        {tpl.part3.enabled && (
-          <View style={[styles.row2, { marginTop: 10 }]}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Phần III - Số câu TLN (tối đa {tpl.part3.totalQuestions})</Text>
-              <TextInput
-                style={styles.input}
-                value={p3Count}
-                onChangeText={setP3Count}
-                keyboardType="number-pad"
-              />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.label}>Điểm / câu</Text>
-              <TextInput
-                style={styles.input}
-                value={p3Pts}
-                onChangeText={setP3Pts}
-                keyboardType="decimal-pad"
-              />
-            </View>
-          </View>
-        )}
-      </View>
+          {tpl.part3.enabled && (
+            <>
+              <Divider style={styles.divider} />
+              <View style={styles.partGroup}>
+                <Text style={styles.partGroupTitle}>Phần III — Trả lời ngắn</Text>
+                <View style={styles.row2}>
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    label={`Số câu (tối đa ${tpl.part3.totalQuestions})`}
+                    value={p3Count}
+                    onChangeText={setP3Count}
+                    keyboardType="number-pad"
+                    style={[styles.paperInput, { flex: 1 }]}
+                    outlineStyle={styles.inputOutline}
+                  />
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    label="Điểm / câu"
+                    value={p3Pts}
+                    onChangeText={setP3Pts}
+                    keyboardType="decimal-pad"
+                    style={[styles.paperInput, { flex: 1 }]}
+                    outlineStyle={styles.inputOutline}
+                  />
+                </View>
+              </View>
+            </>
+          )}
+        </Surface>
 
-      <TouchableOpacity style={styles.submitBtn} onPress={handleCreate}>
-        <Text style={styles.submitBtnText}>Tạo kỳ thi & Nhập đáp án</Text>
-        <Ionicons name="arrow-forward" size={18} color="#FFFFFF" />
-      </TouchableOpacity>
-    </ScrollView>
+        <Button
+          mode="contained"
+          onPress={handleCreate}
+          loading={submitting}
+          disabled={submitting}
+          contentStyle={styles.submitBtnContent}
+          style={styles.submitBtn}
+          labelStyle={styles.submitBtnLabel}
+          icon={({ size, color }) => <Ionicons name="arrow-forward" size={size} color={color} />}
+        >
+          Tạo kỳ thi & Nhập đáp án
+        </Button>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
-  content: { padding: SPACING.lg, gap: 14, paddingBottom: 40 },
+  content: { padding: SPACING.lg, gap: 14 },
   card: {
     backgroundColor: COLORS.surface,
     borderRadius: RADIUS.lg,
     padding: SPACING.lg,
     borderWidth: 1,
     borderColor: COLORS.border,
-    ...SHADOWS.sm,
+    gap: 10,
   },
-  sectionTitle: { fontSize: 15, fontWeight: '800', color: COLORS.text, marginBottom: 10 },
-  label: { fontSize: 12, fontWeight: '700', color: COLORS.textSecondary, marginTop: 8, marginBottom: 5 },
-  input: {
-    backgroundColor: COLORS.bg,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.md,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 14,
-    color: COLORS.text,
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  hint: { fontSize: 11, color: COLORS.textMuted, marginTop: 5 },
+  sectionTitle: { fontSize: 15, fontWeight: '800', color: COLORS.text, marginBottom: 2 },
+  paperInput: { backgroundColor: COLORS.surface, fontSize: 14 },
+  inputOutline: { borderRadius: RADIUS.md },
   row2: { flexDirection: 'row', gap: 10 },
   templateList: { gap: 8 },
   tplItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 12,
+    paddingVertical: 10,
+    paddingLeft: 12,
+    paddingRight: 6,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: COLORS.border,
     backgroundColor: COLORS.bg,
-    gap: 10,
+    gap: 8,
   },
   tplItemActive: {
     borderColor: COLORS.primary,
     backgroundColor: COLORS.primarySoft,
   },
-  tplTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  tplTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
   tplName: { fontSize: 14, fontWeight: '700', color: COLORS.text },
   tplNameActive: { color: COLORS.primaryDark },
   tplSub: { fontSize: 12, color: COLORS.textSecondary, marginTop: 2 },
-  starBadge: {
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: RADIUS.full,
+  defaultChip: { backgroundColor: COLORS.primaryLight, height: 24 },
+  defaultChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: COLORS.primaryDark,
+    marginVertical: 0,
+    marginHorizontal: 4,
   },
-  starBadgeText: { color: '#FFFFFF', fontSize: 10, fontWeight: '700' },
-  submitBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: COLORS.primary,
-    paddingVertical: 15,
-    borderRadius: RADIUS.lg,
-    ...SHADOWS.md,
-  },
-  submitBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  totalChipOk: { backgroundColor: COLORS.successLight },
+  totalChipWarn: { backgroundColor: COLORS.warningLight },
+  totalChipTextOk: { color: COLORS.successDark, fontSize: 12, fontWeight: '800' },
+  totalChipTextWarn: { color: COLORS.warningDark, fontSize: 12, fontWeight: '800' },
+  partGroup: { gap: 8 },
+  partGroupTitle: { fontSize: 13, fontWeight: '700', color: COLORS.primaryDark },
+  divider: { backgroundColor: COLORS.borderLight },
+  hint: { fontSize: 11, color: COLORS.textMuted, lineHeight: 16 },
+  submitBtn: { borderRadius: RADIUS.lg, marginTop: 2 },
+  submitBtnContent: { height: 50, flexDirection: 'row-reverse' },
+  submitBtnLabel: { fontSize: 15, fontWeight: '800' },
 });

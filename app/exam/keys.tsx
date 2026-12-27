@@ -1,62 +1,154 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
+  TextInput as RNTextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { Button, Chip, SegmentedButtons, Surface, TextInput } from 'react-native-paper';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
 import { loadExams, upsertExam } from '@/storage/storage';
 import { AnswerKey, Exam, TrueFalseValue } from '@/types';
 
 const SUB_ITEMS: ('a' | 'b' | 'c' | 'd')[] = ['a', 'b', 'c', 'd'];
 
+function sanitizePart3Input(raw: string): string {
+  // Keep only digits, minus, comma, dot; normalize dot to comma; max 4 chars for 4-col OMR grid
+  const cleaned = raw.replace(/\./g, ',').replace(/[^0-9,-]/g, '');
+  return cleaned.slice(0, 6);
+}
+
+function getPart3Error(val: string): string | null {
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 4) return 'Tối đa 4 ký tự trên phiếu tô';
+  if (!/^-?\d+(,\d+)?$/.test(trimmed)) {
+    return 'Định dạng số không hợp lệ (VD: 7,25 hoặc -1,5)';
+  }
+  return null;
+}
+
 export default function AnswerKeysScreen() {
   const { examId } = useLocalSearchParams<{ examId: string }>();
   const router = useRouter();
+  const navigation = useNavigation();
+  const insets = useSafeAreaInsets();
+
   const [exam, setExam] = useState<Exam | null>(null);
+  const [loading, setLoading] = useState(true);
   const [selectedCodeIdx, setSelectedCodeIdx] = useState(0);
   const [activePart, setActivePart] = useState<'p1' | 'p2' | 'p3'>('p1');
   const [quickPaste, setQuickPaste] = useState('');
   const [newCodeText, setNewCodeText] = useState('');
+  const [isDirty, setIsDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const allowLeaveRef = useRef(false);
 
   useEffect(() => {
-    if (!examId) return;
-    loadExams().then((list) => {
-      const found = list.find((e) => e.id === examId) || null;
-      setExam(found);
-    });
+    if (!examId) {
+      setLoading(false);
+      return;
+    }
+    loadExams()
+      .then((list) => {
+        const found = list.find((e) => e.id === examId) || null;
+        setExam(found);
+        if (found) {
+          if (found.scoring.part1ActiveCount > 0) setActivePart('p1');
+          else if (found.scoring.part2ActiveCount > 0) setActivePart('p2');
+          else if (found.scoring.part3ActiveCount > 0) setActivePart('p3');
+        }
+      })
+      .finally(() => setLoading(false));
   }, [examId]);
 
-  if (!exam) {
-    return (
-      <View style={styles.centered}>
-        <Text>Đang tải đáp án...</Text>
-      </View>
-    );
-  }
+  useEffect(() => {
+    const unsubscribe = navigation.addListener('beforeRemove', (e) => {
+      if (!isDirty || allowLeaveRef.current) return;
+      e.preventDefault();
+      Alert.alert(
+        'Chưa lưu đáp án',
+        'Bạn có thay đổi chưa được lưu. Bạn muốn rời khỏi màn hình này?',
+        [
+          { text: 'Ở lại', style: 'cancel' },
+          {
+            text: 'Bỏ thay đổi',
+            style: 'destructive',
+            onPress: () => {
+              allowLeaveRef.current = true;
+              navigation.dispatch(e.data.action);
+            },
+          },
+        ]
+      );
+    });
+    return unsubscribe;
+  }, [navigation, isDirty]);
 
-  const currentKey: AnswerKey = exam.answerKeys[selectedCodeIdx] || {
+  const safeIdx = exam ? Math.min(selectedCodeIdx, Math.max(0, exam.answerKeys.length - 1)) : 0;
+
+  const currentKey: AnswerKey = exam?.answerKeys[safeIdx] || {
     examCode: '101',
     part1: {},
     part2: {},
     part3: {},
   };
 
+  const partCounts = useMemo(() => {
+    if (!exam) return { p1Filled: 0, p2Filled: 0, p3Filled: 0 };
+    let p1Filled = 0;
+    for (let q = 1; q <= exam.scoring.part1ActiveCount; q++) {
+      if (currentKey.part1[q]) p1Filled++;
+    }
+    let p2Filled = 0;
+    for (let q = 1; q <= exam.scoring.part2ActiveCount; q++) {
+      const obj = currentKey.part2[q];
+      if (obj && SUB_ITEMS.every((s) => obj[s] === 'T' || obj[s] === 'F')) p2Filled++;
+    }
+    let p3Filled = 0;
+    for (let q = 1; q <= exam.scoring.part3ActiveCount; q++) {
+      const val = (currentKey.part3[q] || '').trim();
+      if (val && !getPart3Error(val)) p3Filled++;
+    }
+    return { p1Filled, p2Filled, p3Filled };
+  }, [exam, currentKey]);
+
+  if (loading) {
+    return (
+      <View style={styles.centered}>
+        <ActivityIndicator size="large" color={COLORS.primary} />
+      </View>
+    );
+  }
+
+  if (!exam) {
+    return (
+      <View style={styles.centered}>
+        <Text style={styles.emptyText}>Không tìm thấy kỳ thi.</Text>
+      </View>
+    );
+  }
+
   const updateKey = (updater: (k: AnswerKey) => AnswerKey) => {
     const nextKeys = [...exam.answerKeys];
-    nextKeys[selectedCodeIdx] = updater({
+    nextKeys[safeIdx] = updater({
       ...currentKey,
       part1: { ...currentKey.part1 },
       part2: { ...currentKey.part2 },
       part3: { ...currentKey.part3 },
     });
     setExam({ ...exam, answerKeys: nextKeys });
+    setIsDirty(true);
   };
 
   const handleAddCode = () => {
@@ -73,121 +165,208 @@ export default function AnswerKeysScreen() {
     setExam({ ...exam, answerKeys: nextKeys });
     setSelectedCodeIdx(nextKeys.length - 1);
     setNewCodeText('');
+    setIsDirty(true);
+  };
+
+  const handleDeleteCode = (idx: number) => {
+    if (exam.answerKeys.length <= 1) {
+      Alert.alert('Không thể xóa', 'Kỳ thi cần có ít nhất 1 mã đề.');
+      return;
+    }
+    const target = exam.answerKeys[idx];
+    Alert.alert('Xóa mã đề?', `Xóa toàn bộ đáp án của mã đề ${target.examCode}?`, [
+      { text: 'Hủy', style: 'cancel' },
+      {
+        text: 'Xóa',
+        style: 'destructive',
+        onPress: () => {
+          const nextKeys = exam.answerKeys.filter((_, i) => i !== idx);
+          setExam({ ...exam, answerKeys: nextKeys });
+          setSelectedCodeIdx(Math.max(0, Math.min(safeIdx, nextKeys.length - 1)));
+          setIsDirty(true);
+        },
+      },
+    ]);
   };
 
   const handleQuickPasteP1 = () => {
     const letters = quickPaste.toUpperCase().replace(/[^ABCD]/g, '');
     if (!letters) return;
+    const applied = Math.min(letters.length, exam.scoring.part1ActiveCount);
     updateKey((k) => {
-      for (let i = 0; i < Math.min(letters.length, exam.scoring.part1ActiveCount); i++) {
+      for (let i = 0; i < applied; i++) {
         k.part1[i + 1] = letters[i];
       }
       return k;
     });
     setQuickPaste('');
-    Alert.alert('Đã điền nhanh', `Đã áp dụng ${letters.length} đáp án cho Phần I.`);
+    Alert.alert('Đã điền nhanh', `Đã áp dụng ${applied} đáp án cho Phần I.`);
   };
 
   const handleSave = async () => {
-    await upsertExam(exam);
-    Alert.alert('Đã lưu đáp án', 'Đáp án các mã đề đã được lưu thành công.', [
-      { text: 'Chấm bài ngay', onPress: () => router.replace(`/scan/${exam.id}`) },
-      { text: 'Đóng', onPress: () => router.back() },
-    ]);
+    if (saving) return;
+
+    // Validate Part III entries across all exam codes
+    for (const k of exam.answerKeys) {
+      for (let q = 1; q <= exam.scoring.part3ActiveCount; q++) {
+        const val = k.part3[q] || '';
+        const err = getPart3Error(val);
+        if (err) {
+          Alert.alert(
+            'Đáp án Phần III chưa hợp lệ',
+            `Mã đề ${k.examCode} — Câu ${q}: ${err}.`
+          );
+          return;
+        }
+      }
+    }
+
+    setSaving(true);
+    try {
+      await upsertExam(exam);
+      setIsDirty(false);
+      allowLeaveRef.current = true;
+      Alert.alert('Đã lưu đáp án', 'Đáp án các mã đề đã được lưu thành công.', [
+        { text: 'Chấm bài ngay', onPress: () => router.replace(`/scan/${exam.id}`) },
+        { text: 'Đóng', onPress: () => router.back() },
+      ]);
+    } catch (err) {
+      Alert.alert('Lỗi lưu đáp án', err instanceof Error ? err.message : 'Vui lòng thử lại.');
+    } finally {
+      setSaving(false);
+    }
   };
 
+  const partButtons = [
+    ...(exam.scoring.part1ActiveCount > 0
+      ? [
+          {
+            value: 'p1',
+            label: `P.I (${partCounts.p1Filled}/${exam.scoring.part1ActiveCount})`,
+          },
+        ]
+      : []),
+    ...(exam.scoring.part2ActiveCount > 0
+      ? [
+          {
+            value: 'p2',
+            label: `P.II (${partCounts.p2Filled}/${exam.scoring.part2ActiveCount})`,
+          },
+        ]
+      : []),
+    ...(exam.scoring.part3ActiveCount > 0
+      ? [
+          {
+            value: 'p3',
+            label: `P.III (${partCounts.p3Filled}/${exam.scoring.part3ActiveCount})`,
+          },
+        ]
+      : []),
+  ];
+
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 88 : 80}
+    >
       {/* Exam Code Bar */}
-      <View style={styles.codeBar}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.codeScroll}>
+      <Surface style={styles.codeBar} elevation={0}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.codeScroll}
+          keyboardShouldPersistTaps="handled"
+        >
           {exam.answerKeys.map((k, idx) => {
-            const active = idx === selectedCodeIdx;
+            const active = idx === safeIdx;
+            const canDelete = active && exam.answerKeys.length > 1;
             return (
-              <TouchableOpacity
+              <Chip
                 key={k.examCode}
-                style={[styles.codePill, active && styles.codePillActive]}
+                selected={active}
+                showSelectedCheck={false}
                 onPress={() => setSelectedCodeIdx(idx)}
+                onClose={canDelete ? () => handleDeleteCode(idx) : undefined}
+                style={[styles.codeChip, active && styles.codeChipActive]}
+                textStyle={[styles.codeChipText, active && styles.codeChipTextActive]}
               >
-                <Text style={[styles.codePillText, active && styles.codePillTextActive]}>
-                  Mã {k.examCode}
-                </Text>
-              </TouchableOpacity>
+                Mã {k.examCode}
+              </Chip>
             );
           })}
+
           <View style={styles.addCodeBox}>
-            <TextInput
+            <RNTextInput
               style={styles.addCodeInput}
               value={newCodeText}
               onChangeText={setNewCodeText}
               placeholder="+ Mã đề"
+              placeholderTextColor={COLORS.textMuted}
               keyboardType="number-pad"
+              maxLength={6}
+              returnKeyType="done"
               onSubmitEditing={handleAddCode}
             />
-            {newCodeText.length > 0 && (
-              <TouchableOpacity onPress={handleAddCode}>
+            {newCodeText.trim().length > 0 && (
+              <TouchableOpacity onPress={handleAddCode} hitSlop={8}>
                 <Ionicons name="add-circle" size={22} color={COLORS.primary} />
               </TouchableOpacity>
             )}
           </View>
         </ScrollView>
-      </View>
+      </Surface>
 
       {/* Section Tabs */}
-      <View style={styles.partTabs}>
-        {exam.scoring.part1ActiveCount > 0 && (
-          <TouchableOpacity
-            style={[styles.partTab, activePart === 'p1' && styles.partTabActive]}
-            onPress={() => setActivePart('p1')}
-          >
-            <Text style={[styles.partTabText, activePart === 'p1' && styles.partTabTextActive]}>
-              Phần I ({exam.scoring.part1ActiveCount})
-            </Text>
-          </TouchableOpacity>
-        )}
-        {exam.scoring.part2ActiveCount > 0 && (
-          <TouchableOpacity
-            style={[styles.partTab, activePart === 'p2' && styles.partTabActive]}
-            onPress={() => setActivePart('p2')}
-          >
-            <Text style={[styles.partTabText, activePart === 'p2' && styles.partTabTextActive]}>
-              Phần II ({exam.scoring.part2ActiveCount})
-            </Text>
-          </TouchableOpacity>
-        )}
-        {exam.scoring.part3ActiveCount > 0 && (
-          <TouchableOpacity
-            style={[styles.partTab, activePart === 'p3' && styles.partTabActive]}
-            onPress={() => setActivePart('p3')}
-          >
-            <Text style={[styles.partTabText, activePart === 'p3' && styles.partTabTextActive]}>
-              Phần III ({exam.scoring.part3ActiveCount})
-            </Text>
-          </TouchableOpacity>
-        )}
-      </View>
+      {partButtons.length > 1 && (
+        <View style={styles.partTabsWrap}>
+          <SegmentedButtons
+            value={activePart}
+            onValueChange={(v) => setActivePart(v as 'p1' | 'p2' | 'p3')}
+            buttons={partButtons}
+            density="small"
+          />
+        </View>
+      )}
 
-      <ScrollView contentContainerStyle={styles.body}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.body}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {activePart === 'p1' && (
           <>
             <View style={styles.quickBox}>
               <TextInput
+                mode="outlined"
+                dense
                 style={styles.quickInput}
+                outlineStyle={styles.inputOutline}
                 value={quickPaste}
                 onChangeText={setQuickPaste}
-                placeholder="Dán chuỗi đáp án nhanh (VD: BCBCCADAACAA)"
+                placeholder="Dán nhanh (VD: ABCD...)"
                 autoCapitalize="characters"
+                autoCorrect={false}
               />
-              <TouchableOpacity style={styles.quickBtn} onPress={handleQuickPasteP1}>
-                <Text style={styles.quickBtnText}>Áp dụng</Text>
-              </TouchableOpacity>
+              <Button
+                mode="contained-tonal"
+                onPress={handleQuickPasteP1}
+                disabled={!quickPaste.trim()}
+                style={styles.quickBtn}
+                contentStyle={styles.quickBtnContent}
+                labelStyle={styles.quickBtnLabel}
+                compact
+              >
+                Áp dụng
+              </Button>
             </View>
 
             {Array.from({ length: exam.scoring.part1ActiveCount }, (_, idx) => {
               const q = idx + 1;
               const val = currentKey.part1[q] || '';
               return (
-                <View key={q} style={styles.p1Row}>
+                <Surface key={q} style={styles.p1Row} elevation={0}>
                   <Text style={styles.qNum}>Câu {q}</Text>
                   <View style={styles.optRow}>
                     {['A', 'B', 'C', 'D'].map((opt) => {
@@ -196,6 +375,7 @@ export default function AnswerKeysScreen() {
                         <TouchableOpacity
                           key={opt}
                           style={[styles.optCircle, active && styles.optCircleActive]}
+                          activeOpacity={0.7}
                           onPress={() =>
                             updateKey((k) => {
                               k.part1[q] = active ? '' : opt;
@@ -210,7 +390,7 @@ export default function AnswerKeysScreen() {
                       );
                     })}
                   </View>
-                </View>
+                </Surface>
               );
             })}
           </>
@@ -221,7 +401,7 @@ export default function AnswerKeysScreen() {
             const q = idx + 1;
             const qObj = currentKey.part2[q] || { a: '', b: '', c: '', d: '' };
             return (
-              <View key={q} style={styles.p2Card}>
+              <Surface key={q} style={styles.p2Card} elevation={1}>
                 <Text style={styles.p2Title}>Câu {q} (Đúng / Sai)</Text>
                 {SUB_ITEMS.map((sub) => {
                   const val: TrueFalseValue = qObj[sub] || '';
@@ -231,6 +411,7 @@ export default function AnswerKeysScreen() {
                       <View style={styles.tfGroup}>
                         <TouchableOpacity
                           style={[styles.tfBtn, val === 'T' && styles.tfBtnTrue]}
+                          activeOpacity={0.75}
                           onPress={() =>
                             updateKey((k) => {
                               const prev = k.part2[q] || { a: '', b: '', c: '', d: '' };
@@ -245,6 +426,7 @@ export default function AnswerKeysScreen() {
                         </TouchableOpacity>
                         <TouchableOpacity
                           style={[styles.tfBtn, val === 'F' && styles.tfBtnFalse]}
+                          activeOpacity={0.75}
                           onPress={() =>
                             updateKey((k) => {
                               const prev = k.part2[q] || { a: '', b: '', c: '', d: '' };
@@ -261,45 +443,67 @@ export default function AnswerKeysScreen() {
                     </View>
                   );
                 })}
-              </View>
+              </Surface>
             );
           })}
 
         {activePart === 'p3' &&
           Array.from({ length: exam.scoring.part3ActiveCount }, (_, idx) => {
             const q = idx + 1;
+            const val = currentKey.part3[q] || '';
+            const err = getPart3Error(val);
             return (
-              <View key={q} style={styles.p3Row}>
-                <Text style={styles.qNum}>Câu {q}</Text>
-                <TextInput
-                  style={styles.p3Input}
-                  value={currentKey.part3[q] || ''}
-                  onChangeText={(txt) =>
-                    updateKey((k) => {
-                      k.part3[q] = txt;
-                      return k;
-                    })
-                  }
-                  placeholder="VD: 7,25 hoặc -1,5 hoặc 88"
-                />
-              </View>
+              <Surface key={q} style={styles.p3Card} elevation={0}>
+                <View style={styles.p3Row}>
+                  <Text style={styles.qNum}>Câu {q}</Text>
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    style={styles.p3Input}
+                    outlineStyle={styles.inputOutline}
+                    value={val}
+                    error={Boolean(err)}
+                    autoCorrect={false}
+                    onChangeText={(txt) =>
+                      updateKey((k) => {
+                        k.part3[q] = sanitizePart3Input(txt);
+                        return k;
+                      })
+                    }
+                    placeholder="VD: 7,25 hoặc -1,5"
+                  />
+                </View>
+                {err && <Text style={styles.p3Error}>{err}</Text>}
+              </Surface>
             );
           })}
       </ScrollView>
 
-      <View style={styles.footer}>
-        <TouchableOpacity style={styles.saveBtn} onPress={handleSave}>
-          <Ionicons name="checkmark-circle" size={20} color="#FFFFFF" />
-          <Text style={styles.saveBtnText}>Lưu đáp án</Text>
-        </TouchableOpacity>
-      </View>
-    </View>
+      <Surface
+        style={[styles.footer, { paddingBottom: Math.max(insets.bottom, SPACING.md) }]}
+        elevation={2}
+      >
+        <Button
+          mode="contained"
+          onPress={handleSave}
+          loading={saving}
+          disabled={saving}
+          style={styles.saveBtn}
+          contentStyle={styles.saveBtnContent}
+          labelStyle={styles.saveBtnLabel}
+          icon={({ size, color }) => <Ionicons name="checkmark-circle" size={size} color={color} />}
+        >
+          {isDirty ? 'Lưu thay đổi đáp án' : 'Lưu đáp án'}
+        </Button>
+      </Surface>
+    </KeyboardAvoidingView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
   centered: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  emptyText: { fontSize: 14, color: COLORS.textSecondary },
   codeBar: {
     backgroundColor: COLORS.surface,
     borderBottomWidth: 1,
@@ -307,15 +511,10 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   codeScroll: { paddingHorizontal: SPACING.lg, gap: 8, alignItems: 'center' },
-  codePill: {
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: RADIUS.full,
-    backgroundColor: COLORS.borderLight,
-  },
-  codePillActive: { backgroundColor: COLORS.primary },
-  codePillText: { fontSize: 13, fontWeight: '700', color: COLORS.textSecondary },
-  codePillTextActive: { color: '#FFFFFF' },
+  codeChip: { backgroundColor: COLORS.surfaceMuted },
+  codeChipActive: { backgroundColor: COLORS.primary },
+  codeChipText: { fontSize: 13, fontWeight: '700', color: COLORS.textSecondary },
+  codeChipTextActive: { color: COLORS.textInverse },
   addCodeBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -325,37 +524,22 @@ const styles = StyleSheet.create({
     borderRadius: RADIUS.full,
     paddingHorizontal: 10,
     height: 34,
+    gap: 4,
   },
-  addCodeInput: { fontSize: 13, minWidth: 62, color: COLORS.text },
-  partTabs: {
-    flexDirection: 'row',
-    backgroundColor: COLORS.surface,
-    borderBottomWidth: 1,
-    borderColor: COLORS.border,
+  addCodeInput: { fontSize: 13, minWidth: 62, color: COLORS.text, paddingVertical: 0 },
+  partTabsWrap: {
+    paddingHorizontal: SPACING.lg,
+    paddingTop: SPACING.md,
+    paddingBottom: SPACING.xs,
   },
-  partTab: { flex: 1, paddingVertical: 11, alignItems: 'center' },
-  partTabActive: { borderBottomWidth: 2.5, borderBottomColor: COLORS.primary },
-  partTabText: { fontSize: 13, fontWeight: '600', color: COLORS.textSecondary },
-  partTabTextActive: { color: COLORS.primary, fontWeight: '800' },
-  body: { padding: SPACING.lg, gap: 10, paddingBottom: 100 },
-  quickBox: { flexDirection: 'row', gap: 8, marginBottom: 6 },
-  quickInput: {
-    flex: 1,
-    backgroundColor: COLORS.surface,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.md,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    fontSize: 13,
-  },
-  quickBtn: {
-    backgroundColor: COLORS.darkSurface,
-    paddingHorizontal: 14,
-    borderRadius: RADIUS.md,
-    justifyContent: 'center',
-  },
-  quickBtnText: { color: '#FFFFFF', fontWeight: '700', fontSize: 13 },
+  scroll: { flex: 1 },
+  body: { padding: SPACING.lg, gap: 10, paddingBottom: 24 },
+  quickBox: { flexDirection: 'row', gap: 8, alignItems: 'center', marginBottom: 4 },
+  quickInput: { flex: 1, backgroundColor: COLORS.surface, fontSize: 13 },
+  inputOutline: { borderRadius: RADIUS.md },
+  quickBtn: { borderRadius: RADIUS.md },
+  quickBtnContent: { height: 40 },
+  quickBtnLabel: { fontSize: 13, fontWeight: '700' },
   p1Row: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -367,7 +551,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: COLORS.border,
   },
-  qNum: { fontSize: 14, fontWeight: '700', color: COLORS.text, width: 64 },
+  qNum: { fontSize: 14, fontWeight: '700', color: COLORS.text, width: 62 },
   optRow: { flexDirection: 'row', gap: 10 },
   optCircle: {
     width: 38,
@@ -381,7 +565,7 @@ const styles = StyleSheet.create({
   },
   optCircleActive: { backgroundColor: COLORS.primary, borderColor: COLORS.primary },
   optText: { fontSize: 14, fontWeight: '700', color: COLORS.textSecondary },
-  optTextActive: { color: '#FFFFFF' },
+  optTextActive: { color: COLORS.textInverse },
   p2Card: {
     backgroundColor: COLORS.surface,
     borderRadius: RADIUS.lg,
@@ -405,47 +589,26 @@ const styles = StyleSheet.create({
   tfBtnTrue: { backgroundColor: COLORS.success, borderColor: COLORS.success },
   tfBtnFalse: { backgroundColor: COLORS.danger, borderColor: COLORS.danger },
   tfText: { fontSize: 13, fontWeight: '700', color: COLORS.textSecondary },
-  tfTextActive: { color: '#FFFFFF' },
-  p3Row: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  tfTextActive: { color: COLORS.textInverse },
+  p3Card: {
     backgroundColor: COLORS.surface,
     padding: 12,
     borderRadius: RADIUS.md,
     borderWidth: 1,
     borderColor: COLORS.border,
-    gap: 10,
+    gap: 4,
   },
-  p3Input: {
-    flex: 1,
-    backgroundColor: COLORS.bg,
-    borderWidth: 1,
-    borderColor: COLORS.border,
-    borderRadius: RADIUS.sm,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    fontSize: 15,
-    fontWeight: '700',
-    color: COLORS.text,
-  },
+  p3Row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  p3Input: { flex: 1, backgroundColor: COLORS.surface, fontSize: 15, fontWeight: '700' },
+  p3Error: { fontSize: 11, color: COLORS.danger, marginLeft: 72, fontWeight: '600' },
   footer: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
     backgroundColor: COLORS.surface,
-    padding: SPACING.lg,
+    paddingHorizontal: SPACING.lg,
+    paddingTop: SPACING.md,
     borderTopWidth: 1,
     borderColor: COLORS.border,
   },
-  saveBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: COLORS.primary,
-    paddingVertical: 14,
-    borderRadius: RADIUS.lg,
-  },
-  saveBtnText: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
+  saveBtn: { borderRadius: RADIUS.lg },
+  saveBtnContent: { height: 48 },
+  saveBtnLabel: { fontSize: 15, fontWeight: '800' },
 });
