@@ -343,8 +343,20 @@ export default function AnswerKeysScreen() {
 
     setSaving(true);
     try {
-      await upsertExam(exam);
-      const regraded = await regradeExamPapers(exam);
+      const normalizedExam: Exam = {
+        ...exam,
+        answerKeys: exam.answerKeys.map((k) => {
+          const cleanP3: Record<number, string> = {};
+          for (const [qStr, val] of Object.entries(k.part3)) {
+            const trimmed = (val || '').trim();
+            if (trimmed) cleanP3[Number(qStr)] = trimmed;
+          }
+          return { ...k, part3: cleanP3 };
+        }),
+      };
+      await upsertExam(normalizedExam);
+      const regraded = await regradeExamPapers(normalizedExam);
+      setExam(normalizedExam);
       setIsDirty(false);
       allowLeaveRef.current = true;
       const msg =

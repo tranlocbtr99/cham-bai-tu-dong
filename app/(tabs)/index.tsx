@@ -27,23 +27,28 @@ export default function HomeScreen() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (isActive?: () => boolean) => {
     try {
       const [loadedExams, loadedPapers] = await Promise.all([ensureSeedData(), loadAllPapers()]);
+      if (isActive && !isActive()) return;
       setExams(loadedExams);
       setPapers(loadedPapers);
     } catch {
       // Keep existing state if storage temporarily fails
     } finally {
-      setLoading(false);
+      if (!isActive || isActive()) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
+      let active = true;
       RNStatusBar.setBarStyle('light-content', true);
-      loadData();
+      loadData(() => active);
       return () => {
+        active = false;
         RNStatusBar.setBarStyle('dark-content', true);
       };
     }, [loadData])
@@ -51,8 +56,11 @@ export default function HomeScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadData();
-    setRefreshing(false);
+    try {
+      await loadData();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleDeleteExam = (exam: Exam) => {
@@ -79,9 +87,14 @@ export default function HomeScreen() {
     );
   };
 
+  const examIdSet = new Set(exams.map((e) => e.id));
+  const validPapers = papers.filter((p) => examIdSet.has(p.examId));
   const avgScore =
-    papers.length > 0
-      ? (papers.reduce((acc, p) => acc + p.score, 0) / papers.length).toFixed(2)
+    validPapers.length > 0
+      ? (
+          validPapers.reduce((acc, p) => acc + (Number.isFinite(p.score) ? p.score : 0), 0) /
+          validPapers.length
+        ).toFixed(2)
       : '—';
 
   return (
@@ -114,7 +127,7 @@ export default function HomeScreen() {
           <View style={styles.statDivider} />
           <View style={styles.statBox}>
             <Text style={styles.statValue} numberOfLines={1} adjustsFontSizeToFit>
-              {papers.length}
+              {validPapers.length}
             </Text>
             <Text style={styles.statLabel} numberOfLines={1}>
               Bài đã chấm

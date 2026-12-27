@@ -125,7 +125,7 @@ export default function PaperDetailScreen() {
 
   const handleSavePart3Edit = (question: number) => {
     if (!paper) return;
-    const cleaned = p3Draft.trim().replace(/\./g, ',');
+    const cleaned = p3Draft.trim().replace(/\./g, ',').replace(/[^0-9,-]/g, '').slice(0, 6);
     const nextDetails = paper.part3Details.map((d) =>
       d.question === question ? { ...d, selected: cleaned } : d
     );
@@ -376,13 +376,16 @@ export default function PaperDetailScreen() {
                       style={styles.p3TapArea}
                       onPress={() => {
                         setEditingP3Question(d.question);
-                        setP3Draft(d.selected || '');
+                        setP3Draft(d.selected === 'MULTI' ? '' : d.selected || '');
                       }}
                       activeOpacity={0.7}
                     >
                       <Text style={styles.p3Ans}>
-                        Tô: <Text style={styles.p3AnsBold}>{d.selected || 'Trống'}</Text> • Đáp án:{' '}
-                        <Text style={styles.p3AnsBold}>{d.correct || '?'}</Text>
+                        Tô:{' '}
+                        <Text style={styles.p3AnsBold}>
+                          {d.selected === 'MULTI' ? 'Nhiều ô' : d.selected || 'Trống'}
+                        </Text>{' '}
+                        • Đáp án: <Text style={styles.p3AnsBold}>{d.correct || '?'}</Text>
                       </Text>
                       <Ionicons name="pencil-outline" size={14} color={COLORS.textMuted} />
                     </TouchableOpacity>

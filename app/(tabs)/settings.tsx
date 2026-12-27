@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Image,
@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Button, Card, Divider, ProgressBar, Switch, TextInput } from 'react-native-paper';
 import { COLORS, LAYOUT, RADIUS, SHADOWS, SPACING, TYPOGRAPHY } from '@/constants/theme';
@@ -27,6 +28,7 @@ import { speakScoreVietnamese } from '@/services/speechService';
 
 export default function SettingsScreen() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const [checkingOta, setCheckingOta] = useState(false);
   const [downloadingApk, setDownloadingApk] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
@@ -37,18 +39,28 @@ export default function SettingsScreen() {
   const versionInfo = getAppVersionInfo();
 
   useEffect(() => {
-    let mounted = true;
-    loadSettings()
-      .then((loaded) => {
-        if (mounted) setSettings(loaded);
-      })
-      .catch(() => {});
     return () => {
-      mounted = false;
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      loadSettings()
+        .then((loaded) => {
+          if (active) {
+            settingsRef.current = loaded;
+            setSettings(loaded);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }, [])
+  );
 
   const flashSaved = () => {
     setSavedToast(true);
@@ -66,17 +78,24 @@ export default function SettingsScreen() {
   };
 
   const updateImmediate = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    const next = { ...settings, [key]: value };
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const next = { ...settingsRef.current, [key]: value };
+    settingsRef.current = next;
     setSettings(next);
     persistSettings(next);
   };
 
   const updateTextField = <K extends 'schoolName' | 'teacherName'>(key: K, value: string) => {
-    const next = { ...settings, [key]: value };
+    const next = { ...settingsRef.current, [key]: value };
+    settingsRef.current = next;
     setSettings(next);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
-      persistSettings(next);
+      saveTimerRef.current = null;
+      persistSettings(settingsRef.current);
     }, 450);
   };
 
@@ -84,8 +103,8 @@ export default function SettingsScreen() {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
+      persistSettings(settingsRef.current);
     }
-    persistSettings(settings);
   };
 
   const openExternalUrl = async (url: string) => {
@@ -106,7 +125,10 @@ export default function SettingsScreen() {
     setDownloadingApk(true);
     setDownloadPct(0);
     try {
-      await downloadAndInstallApk(apkUrl, tag, (pct) => setDownloadPct(pct));
+      await downloadAndInstallApk(apkUrl, tag, (pct) => {
+        const clamped = Number.isFinite(pct) ? Math.max(0, Math.min(100, Math.round(pct))) : 0;
+        setDownloadPct(clamped);
+      });
     } catch (err) {
       Alert.alert(
         'Không thể tải/cài đặt bản cập nhật',
@@ -120,6 +142,7 @@ export default function SettingsScreen() {
   };
 
   const handleCheckOta = async () => {
+    if (checkingOta || downloadingApk) return;
     setCheckingOta(true);
     try {
       const res = await checkForOtaUpdate();

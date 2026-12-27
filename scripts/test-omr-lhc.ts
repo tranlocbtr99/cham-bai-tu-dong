@@ -4,6 +4,7 @@ import path from 'path';
 import { homographyFromUnitSquare } from '../src/omr/homography';
 import {
   decodeJpegToGray,
+  detectLiveCornerBoxes,
   detectSheetFiducials,
   extractAnswerKeyFromJpeg,
   gradeRawResult,
@@ -235,4 +236,8 @@ assert.notStrictEqual(
   '90-degree rotated convex quad must succeed'
 );
 
-console.log('\nALL 5 REAL PHOTOS + OMR, KEY EXTRACTION & REGRADE ASSERTIONS PASSED 100%!');
+// Live 4-corner detection check on upright portrait sheet
+const liveCheck = detectLiveCornerBoxes(primaryBytes!);
+assert.strictEqual(liveCheck.allLocked, true, 'Live 4-corner detector must lock 4/4 on upright LHC sheet');
+
+console.log('\nALL 5 REAL PHOTOS + OMR, LIVE CORNERS, KEY EXTRACTION & REGRADE ASSERTIONS PASSED 100%!');

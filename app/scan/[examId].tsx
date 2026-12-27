@@ -79,6 +79,28 @@ export default function ScanScreen() {
   const [sessionCount, setSessionCount] = useState(0);
   const [cornerState, setCornerState] = useState<LiveCornerDetectionResult>(EMPTY_CORNERS);
 
+  // Refs prevent stale closures inside async camera ticks without remounting CameraView
+  const examRef = useRef<Exam | null>(null);
+  const selectedCodeIdxRef = useRef(0);
+  const hapticsEnabledRef = useRef(true);
+  const soundEnabledRef = useRef(true);
+
+  useEffect(() => {
+    examRef.current = exam;
+  }, [exam]);
+
+  useEffect(() => {
+    selectedCodeIdxRef.current = selectedCodeIdx;
+  }, [selectedCodeIdx]);
+
+  useEffect(() => {
+    hapticsEnabledRef.current = hapticsEnabled;
+  }, [hapticsEnabled]);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
   // Quick inline SBD editing inside giant score card
   const [editingSbd, setEditingSbd] = useState(false);
   const [sbdDraft, setSbdDraft] = useState('');
@@ -95,8 +117,8 @@ export default function ScanScreen() {
         loadExams().then((list) => {
           const found = list.find((e) => e.id === examId) || null;
           setExam(found);
-          if (found && selectedCodeIdx >= found.answerKeys.length) {
-            setSelectedCodeIdx(0);
+          if (found) {
+            setSelectedCodeIdx((prev) => (prev >= found.answerKeys.length ? 0 : prev));
           }
         });
       }
@@ -109,7 +131,7 @@ export default function ScanScreen() {
         setIsFocused(false);
         setTorch(false);
       };
-    }, [examId, selectedCodeIdx])
+    }, [examId])
   );
 
   useEffect(() => {
@@ -118,47 +140,88 @@ export default function ScanScreen() {
     };
   }, []);
 
-  const finalizeGradedPaper = useCallback(
-    async (paper: GradedPaper) => {
-      if (exam) {
-        const studentMatch = lookupStudentBySbd(exam, paper.studentSbd);
-        if (studentMatch) {
-          paper.studentName = studentMatch.fullName;
-        }
-      }
+  /**
+   * Normalizes a camera capture to upright portrait and resizes to targetWidth.
+   * When phone is held flat over a desk, Android CameraX often outputs a 90°-rotated
+   * landscape JPEG (width > height, top of sheet on the right). Rotating 270° restores
+   * upright portrait so 4-corner live detection and AnnotatedSheetView align 1-to-1.
+   */
+  const prepareImageForOmr = async (
+    uri: string,
+    targetWidth: number,
+    compress: number,
+    fromCamera: boolean
+  ) => {
+    let manipulated = await ImageManipulator.manipulateAsync(
+      uri,
+      [{ resize: { width: targetWidth } }],
+      { compress, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+    );
 
-      await addGradedPaper(paper);
-      setSessionCount((c) => c + 1);
-      setEditingSbd(false);
-      setSbdDraft(paper.studentSbd);
-      setGradedResult(paper);
+    if (fromCamera && manipulated.width > manipulated.height) {
+      manipulated = await ImageManipulator.manipulateAsync(
+        manipulated.uri,
+        [{ rotate: 270 }, { resize: { width: targetWidth } }],
+        { compress, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+      );
+    }
 
-      if (hapticsEnabled) {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      }
-      if (soundEnabled) {
-        speakScoreVietnamese(paper.score, paper.studentName);
-      }
-    },
-    [exam, hapticsEnabled, soundEnabled]
-  );
+    return manipulated;
+  };
 
-  const processImageUri = async (uri: string, resizeWidth = 1400, silentOnUnlock = false) => {
-    if (!exam) {
+  const finalizeGradedPaper = useCallback(async (paper: GradedPaper) => {
+    const activeExam = examRef.current;
+    if (activeExam) {
+      const studentMatch = lookupStudentBySbd(activeExam, paper.studentSbd);
+      if (studentMatch) {
+        paper.studentName = studentMatch.fullName;
+      }
+    }
+
+    await addGradedPaper(paper);
+    setSessionCount((c) => c + 1);
+    setEditingSbd(false);
+    setSbdDraft(paper.studentSbd);
+    setGradedResult(paper);
+
+    if (hapticsEnabledRef.current) {
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    }
+    if (soundEnabledRef.current) {
+      speakScoreVietnamese(paper.score, paper.studentName);
+    }
+  }, []);
+
+  const processImageUri = async (
+    uri: string,
+    resizeWidth = 1400,
+    silentOnUnlock = false,
+    fromCamera = true,
+    alreadyLocked = false
+  ) => {
+    const activeExam = examRef.current;
+    if (!activeExam) {
       if (!silentOnUnlock) {
         Alert.alert('Chưa tải xong kỳ thi', 'Vui lòng chờ một giây rồi thử lại.');
       }
+      if (alreadyLocked) {
+        processingRef.current = false;
+        setProcessing(false);
+      }
       return;
     }
-    if (processingRef.current) return;
-    processingRef.current = true;
+    if (!alreadyLocked) {
+      if (processingRef.current) return;
+      processingRef.current = true;
+    }
     if (!silentOnUnlock) setProcessing(true);
 
     try {
-      const manipulated = await ImageManipulator.manipulateAsync(
+      const manipulated = await prepareImageForOmr(
         uri,
-        [{ resize: { width: resizeWidth } }],
-        { compress: silentOnUnlock ? 0.85 : 0.9, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        resizeWidth,
+        silentOnUnlock ? 0.85 : 0.9,
+        fromCamera
       );
 
       if (!manipulated.base64) {
@@ -166,7 +229,7 @@ export default function ScanScreen() {
       }
 
       const bytes = base64ToUint8Array(manipulated.base64);
-      const tpl = getTemplateById(exam.templateId);
+      const tpl = getTemplateById(activeExam.templateId);
       const { result, width, height } = readSheetFromJpeg(bytes, tpl);
 
       if (!result.fiducials.isLocked) {
@@ -177,20 +240,23 @@ export default function ScanScreen() {
         );
       }
 
-      const safeIdx = Math.min(selectedCodeIdx, Math.max(0, exam.answerKeys.length - 1));
+      const safeIdx = Math.min(
+        selectedCodeIdxRef.current,
+        Math.max(0, activeExam.answerKeys.length - 1)
+      );
       const matchedKey =
         (result.examCode
-          ? exam.answerKeys.find((k) => k.examCode === result.examCode)
+          ? activeExam.answerKeys.find((k) => k.examCode === result.examCode)
           : undefined) ||
-        exam.answerKeys[safeIdx] ||
-        exam.answerKeys[0];
+        activeExam.answerKeys[safeIdx] ||
+        activeExam.answerKeys[0];
 
       if (!matchedKey) {
         if (silentOnUnlock) return;
         throw new Error('Kỳ thi chưa có đáp án. Vui lòng nhập đáp án trước khi chấm.');
       }
 
-      const paper = gradeRawResult(result, exam, matchedKey, {
+      const paper = gradeRawResult(result, activeExam, matchedKey, {
         imageUri: manipulated.uri,
         imageWidth: width,
         imageHeight: height,
@@ -240,27 +306,23 @@ export default function ScanScreen() {
       autoTickBusyRef.current = true;
       try {
         const photo = await cameraRef.current.takePictureAsync({
-          quality: 0.45,
+          quality: 0.78,
           shutterSound: false,
-          skipProcessing: true,
+          skipProcessing: false,
         });
         if (!photo?.uri || processingRef.current) return;
 
-        const preview = await ImageManipulator.manipulateAsync(
-          photo.uri,
-          [{ resize: { width: 560 } }],
-          { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-        );
+        const preview = await prepareImageForOmr(photo.uri, 720, 0.75, true);
         if (!preview.base64 || processingRef.current) return;
 
         const corners = detectLiveCornerBoxes(base64ToUint8Array(preview.base64));
         setCornerState(corners);
 
         if (corners.allLocked && !processingRef.current) {
-          await processImageUri(photo.uri, 1400, true);
+          await processImageUri(photo.uri, 1400, true, true, false);
         }
-      } catch {
-        // Silent retry on next interval
+      } catch (err) {
+        console.warn('[AutoScan]', err);
       } finally {
         autoTickBusyRef.current = false;
       }
@@ -268,7 +330,7 @@ export default function ScanScreen() {
 
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoScan, isFocused, gradedResult, permission?.granted, exam, selectedCodeIdx, soundEnabled, hapticsEnabled]);
+  }, [autoScan, isFocused, gradedResult, permission?.granted, exam]);
 
   const handleCapture = async () => {
     if (!cameraRef.current || processingRef.current || gradedResult) return;
@@ -279,10 +341,10 @@ export default function ScanScreen() {
         quality: 0.85,
         skipProcessing: false,
       });
-      processingRef.current = false;
       if (photo?.uri) {
-        await processImageUri(photo.uri, 1400, false);
+        await processImageUri(photo.uri, 1400, false, true, true);
       } else {
+        processingRef.current = false;
         setProcessing(false);
       }
     } catch {
@@ -294,7 +356,7 @@ export default function ScanScreen() {
 
   const handlePickGallery = async () => {
     if (processingRef.current) return;
-    if (!exam) {
+    if (!examRef.current) {
       Alert.alert('Chưa tải xong kỳ thi', 'Vui lòng thử lại sau giây lát.');
       return;
     }
@@ -304,7 +366,7 @@ export default function ScanScreen() {
         quality: 0.9,
       });
       if (!res.canceled && res.assets?.[0]?.uri) {
-        await processImageUri(res.assets[0].uri, 1400, false);
+        await processImageUri(res.assets[0].uri, 1400, false, false, false);
       }
     } catch {
       Alert.alert(
@@ -317,8 +379,10 @@ export default function ScanScreen() {
   const handleSaveInlineSbd = async () => {
     if (!gradedResult) return;
     const nextSbd = sbdDraft.trim();
-    const matchedStudent = lookupStudentBySbd(exam, nextSbd);
-    const nextName = matchedStudent?.fullName || gradedResult.studentName;
+    const matchedStudent = lookupStudentBySbd(examRef.current, nextSbd);
+    const nextName =
+      matchedStudent?.fullName ||
+      (nextSbd === gradedResult.studentSbd ? gradedResult.studentName : undefined);
 
     try {
       const all = await loadAllPapers();

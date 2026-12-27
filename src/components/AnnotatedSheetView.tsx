@@ -30,16 +30,16 @@ export function AnnotatedSheetView({
   if (!imageUri) return null;
 
   const effectiveW =
-    naturalSize && naturalSize.w > 0
-      ? naturalSize.w
-      : imageWidth && imageWidth > 0
-        ? imageWidth
+    imageWidth && imageWidth > 0
+      ? imageWidth
+      : naturalSize && naturalSize.w > 0
+        ? naturalSize.w
         : 768;
   const effectiveH =
-    naturalSize && naturalSize.h > 0
-      ? naturalSize.h
-      : imageHeight && imageHeight > 0
-        ? imageHeight
+    imageHeight && imageHeight > 0
+      ? imageHeight
+      : naturalSize && naturalSize.h > 0
+        ? naturalSize.h
         : 1024;
 
   const rawAspect = effectiveW / effectiveH;

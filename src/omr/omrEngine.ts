@@ -764,8 +764,8 @@ export function detectSheetFiducials(
  * adjacent to Part III Col 1 / Col 4 cannot contaminate the score.
  */
 function sampleBubbleInnerDarkness(img: GrayImage, cx: number, cy: number, r: number): number {
-  const innerR = Math.max(2, Math.round(r * 0.58));
-  const d = Math.max(1, Math.round(r * 0.22));
+  const innerR = Math.max(2, Math.round(r * 0.55));
+  const d = Math.max(1, Math.round(r * 0.26));
   let minMean = rectMean(img, cx - innerR, cy - innerR, cx + innerR, cy + innerR);
   const m1 = rectMean(img, cx + d - innerR, cy - innerR, cx + d + innerR, cy + innerR);
   if (m1 < minMean) minMean = m1;
@@ -778,11 +778,6 @@ function sampleBubbleInnerDarkness(img: GrayImage, cx: number, cy: number, r: nu
   return minMean;
 }
 
-/**
- * Detrended column-local bubble scorer: compares each bubble against the 2nd-brightest
- * vertical neighbor within [i-2, i-1, i+1, i+2] in the same column.
- * Immune to BOTH vertical table borders/printed digits AND smooth top-to-bottom lighting gradients.
- */
 function scoreColumnDetrended(innerMeans: number[]): number[] {
   const n = innerMeans.length;
   const out: number[] = new Array(n);
@@ -791,6 +786,12 @@ function scoreColumnDetrended(innerMeans: number[]): number[] {
     for (const off of [-2, -1, 1, 2]) {
       const j = i + off;
       if (j >= 0 && j < n) neighbors.push(innerMeans[j]);
+    }
+    if (neighbors.length <= 2) {
+      for (const off of [-3, 3]) {
+        const j = i + off;
+        if (j >= 0 && j < n) neighbors.push(innerMeans[j]);
+      }
     }
     neighbors.sort((a, b) => b - a);
     const localBg = neighbors.length >= 2 ? neighbors[1] : neighbors[0] ?? innerMeans[i];
@@ -882,13 +883,21 @@ export function detectLiveCornerBoxes(jpegBytes: Uint8Array): LiveCornerDetectio
   const blobs = findBlackSquareMarkers(img);
   const W = img.width;
   const H = img.height;
-  const minSide = Math.min(W, H) * 0.015;
-  const candidates = blobs.filter(
-    (b) => Math.min(b.width, b.height) >= minSide && b.fillRatio >= 0.60
-  );
+  const minDim = Math.min(W, H);
+  const minSide = minDim * 0.013;
+  const maxSide = minDim * 0.09;
+  const candidates = blobs.filter((b) => {
+    const sMin = Math.min(b.width, b.height);
+    const sMax = Math.max(b.width, b.height);
+    if (sMin < minSide || sMax > maxSide || b.fillRatio < 0.55) return false;
+    // Require bright paper margin around the fiducial square to reject dark desk corners
+    const pad = Math.max(6, Math.round(sMax * 1.4));
+    const surroundMean = rectMean(img, b.cx - pad, b.cy - pad, b.cx + pad, b.cy + pad);
+    return surroundMean >= 85;
+  });
 
-  const zoneW = W * 0.28;
-  const zoneH = H * 0.28;
+  const zoneW = W * 0.30;
+  const zoneH = H * 0.30;
 
   const findInZone = (xMin: number, xMax: number, yMin: number, yMax: number): LiveCornerState => {
     let best: DarkBlob | null = null;
@@ -1082,34 +1091,49 @@ export function readSheetFromJpeg(
       template.fiducialMode === 'lhc_multi_anchor' && fiducials.upperLeft && fiducials.upperRight;
     const H = useUpperSpace ? sbdH : mainH;
 
-    // Fast coarse-to-fine unsupervised SBD alignment (single-point lookup: ~12x faster)
+    // Fast coarse-to-fine unsupervised SBD alignment using inner-bubble detrended contrast
+    // Strictly bounded so col 5 never drifts right onto the vertical SBD barcode.
     let bestDu = 0;
     let bestDv = 0;
     let bestStepScale = 1;
     let bestAlignScore = -1;
-    const coarseDu = useUpperSpace ? [-0.024, -0.016, -0.008, 0, 0.008, 0.016, 0.024] : [0];
-    const coarseDv = useUpperSpace ? [-0.016, -0.008, 0, 0.008, 0.016] : [0];
+    const coarseDu = useUpperSpace ? [-0.018, -0.012, -0.006, 0, 0.006, 0.012] : [0];
+    const coarseDv = useUpperSpace ? [-0.014, -0.007, 0, 0.007, 0.014] : [0];
     const stepScales = useUpperSpace ? [1.0, 1.08] : [1.0];
     const prSbd = grid.radius * approxSheetWidth;
+    const alignInnerR = Math.max(2, Math.round(prSbd * 0.55));
 
     const evalSbdShift = (du: number, dv: number, stepScale: number): number => {
       const effStepX = grid.stepX * stepScale;
+      // Hard guard: last SBD column must stay left of the vertical barcode (~u = 0.965)
+      if (useUpperSpace && grid.originX + du + (grid.digits - 1) * effStepX > 0.958) {
+        return -1;
+      }
       let totalContrast = 0;
       for (let col = 0; col < grid.digits; col++) {
-        let maxS = 0;
-        const colScores: number[] = [];
+        const innerMeans: number[] = [];
         for (let digit = 0; digit < 10; digit++) {
           const pt = applyHomography(
             H,
             grid.originX + du + col * effStepX,
             grid.originY + dv + digit * grid.stepY
           );
-          const sc = sampleBubbleFillScoreOnce(img, pt.x, pt.y, prSbd);
-          colScores.push(sc);
-          if (sc > maxS) maxS = sc;
+          innerMeans.push(
+            rectMean(
+              img,
+              pt.x - alignInnerR,
+              pt.y - alignInnerR,
+              pt.x + alignInnerR,
+              pt.y + alignInnerR
+            )
+          );
         }
-        colScores.sort((a, b) => a - b);
-        totalContrast += Math.min(0.28, Math.max(0, maxS - colScores[5]));
+        const sc = scoreColumnDetrended(innerMeans);
+        let maxS = 0;
+        for (let k = 0; k < sc.length; k++) {
+          if (sc[k] > maxS) maxS = sc[k];
+        }
+        totalContrast += Math.min(0.32, maxS);
       }
       return totalContrast;
     };
@@ -1128,11 +1152,11 @@ export function readSheetFromJpeg(
       }
     }
 
-    // Refine ±0.004 around coarse optimum
+    // Refine ±0.003 around coarse optimum
     if (useUpperSpace) {
       const baseDu = bestDu;
       const baseDv = bestDv;
-      for (const ddu of [-0.004, 0, 0.004]) {
+      for (const ddu of [-0.003, 0, 0.003]) {
         for (const ddv of [-0.004, 0, 0.004]) {
           if (ddu === 0 && ddv === 0) continue;
           const totalContrast = evalSbdShift(baseDu + ddu, baseDv + ddv, bestStepScale);
@@ -1157,7 +1181,7 @@ export function readSheetFromJpeg(
         innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, prSbd));
       }
       const scores = scoreColumnDetrended(innerMeans);
-      const cls = classifyBubbleGroup(scores, 0.18, 0.09);
+      const cls = classifyBubbleGroup(scores, 0.15, 0.075);
       if (cls.index >= 0) {
         sbd += String(cls.index);
         bubbleCenters.sbd.push({
@@ -1211,7 +1235,7 @@ export function readSheetFromJpeg(
           };
         }
         const scores = scoreBubbleGroupRelative(innerMeans);
-        const cls = classifyBubbleGroup(scores, 0.22, 0.11);
+        const cls = classifyBubbleGroup(scores, 0.17, 0.085);
         if (cls.isMultiple) {
           part1[qNum] = 'MULTI';
         } else if (cls.index >= 0) {
@@ -1274,12 +1298,12 @@ export function readSheetFromJpeg(
         const scoreT = Math.max(0, (qBgMean - meanT) / denom);
         const scoreF = Math.max(0, (qBgMean - meanF) / denom);
 
-        const thr = 0.22;
-        if (scoreT >= 0.28 && scoreF >= 0.28 && Math.abs(scoreT - scoreF) < 0.09) {
+        const thr = 0.18;
+        if (scoreT >= 0.26 && scoreF >= 0.26 && Math.abs(scoreT - scoreF) < 0.08) {
           ans[sub] = ''; // both marked -> invalid
-        } else if (scoreT >= thr && scoreT > scoreF + 0.08) {
+        } else if (scoreT >= thr && scoreT > scoreF + 0.06) {
           ans[sub] = 'T';
-        } else if (scoreF >= thr && scoreF > scoreT + 0.08) {
+        } else if (scoreF >= thr && scoreF > scoreT + 0.06) {
           ans[sub] = 'F';
         }
       }
@@ -1292,6 +1316,55 @@ export function readSheetFromJpeg(
     const useSectionH =
       template.fiducialMode === 'lhc_multi_anchor' && fiducials.p3TopLeft && fiducials.p3TopRight;
     const H = useSectionH ? p3H : mainH;
+
+    // Rigid global micro-alignment (du, dv) across all Part III questions jointly
+    // Absorbs paper curl & perspective drift without ever shifting individual columns onto wrong rows.
+    let bestP3Du = 0;
+    let bestP3Dv = 0;
+    if (useSectionH && template.part3.questions.length > 0) {
+      let bestP3Score = -1;
+      const p3DuRange = [-0.006, -0.003, 0, 0.003, 0.006];
+      const p3DvRange = [-0.016, -0.008, 0, 0.008, 0.016];
+      for (const du of p3DuRange) {
+        for (const dv of p3DvRange) {
+          let shiftScore = 0;
+          for (const q of template.part3.questions) {
+            const pr = q.radius * approxSheetWidth;
+            for (let col = 0; col < 4; col++) {
+              const rowIdxs: number[] = [];
+              if (q.minusCols.includes(col)) rowIdxs.push(0);
+              if (q.commaCols.includes(col)) rowIdxs.push(1);
+              if (q.digitCols.includes(col)) {
+                for (let d = 0; d < 10; d++) rowIdxs.push(d + 2);
+              }
+              const innerMeans: number[] = [];
+              for (const rowIdx of rowIdxs) {
+                const pt = applyHomography(
+                  H,
+                  q.originX + du + col * q.stepX,
+                  q.originY + dv + rowIdx * q.stepY
+                );
+                const innerR = Math.max(2, Math.round(pr * 0.52));
+                innerMeans.push(rectMean(img, pt.x - innerR, pt.y - innerR, pt.x + innerR, pt.y + innerR));
+              }
+              const sc = scoreColumnDetrended(innerMeans);
+              let maxS = 0;
+              for (let k = 0; k < sc.length; k++) {
+                if (sc[k] > maxS) maxS = sc[k];
+              }
+              if (maxS >= 0.14) {
+                shiftScore += Math.min(0.45, maxS);
+              }
+            }
+          }
+          if (shiftScore > bestP3Score) {
+            bestP3Score = shiftScore;
+            bestP3Du = du;
+            bestP3Dv = dv;
+          }
+        }
+      }
+    }
 
     for (const q of template.part3.questions) {
       let value = '';
@@ -1311,15 +1384,15 @@ export function readSheetFromJpeg(
         const pr = q.radius * approxSheetWidth;
 
         for (const cand of rowCandidates) {
-          const u = q.originX + col * q.stepX;
-          const v = q.originY + cand.rowIdx * q.stepY;
+          const u = q.originX + bestP3Du + col * q.stepX;
+          const v = q.originY + bestP3Dv + cand.rowIdx * q.stepY;
           const pt = applyHomography(H, u, v);
           pts.push(pt);
           innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, pr));
         }
 
         const scores = scoreColumnDetrended(innerMeans);
-        const cls = classifyBubbleGroup(scores, 0.20, 0.11);
+        const cls = classifyBubbleGroup(scores, 0.19, 0.105);
         if (cls.isMultiple) {
           hasMultipleInAnyCol = true;
           if (cls.index >= 0) {

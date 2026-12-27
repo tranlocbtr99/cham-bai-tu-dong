@@ -63,12 +63,12 @@ function buildLhcPart2Questions(): TrueFalseQuestionSpec[] {
  * Helper to build Lê Hoàng Chiếu Part III (6 Short Answer numeric grid questions).
  */
 function buildLhcPart3Questions(): ShortAnswerQuestionSpec[] {
-  // Calibrated directly in p3H section-normalized [0..1] coordinates
-  const startX = 0.0785;
-  const blockGapX = 0.1561;
-  const originY = 0.144;
-  const stepX = 0.0315;
-  const stepY = 0.0641;
+  // Calibrated across all real-world LHC photos in p3H section-normalized [0..1] coordinates
+  const startX = 0.0772;
+  const blockGapX = 0.1557;
+  const originY = 0.1435;
+  const stepX = 0.0314;
+  const stepY = 0.0654;
   const radius = 0.010;
 
   const questions: ShortAnswerQuestionSpec[] = [];
