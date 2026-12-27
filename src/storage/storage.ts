@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { regradePaperFromDetails } from '@/omr/omrEngine';
 import { Exam, GradedPaper, StudentRosterEntry } from '@/types';
 
 const EXAMS_KEY = '@cham_bai_tu_dong/exams_v1';
@@ -117,6 +118,24 @@ export async function addGradedPaper(paper: GradedPaper): Promise<GradedPaper[]>
 export async function deleteGradedPaper(paperId: string): Promise<void> {
   const all = await loadAllPapers();
   await saveAllPapers(all.filter((p) => p.id !== paperId));
+}
+
+/**
+ * Re-grades all saved papers belonging to `exam.id` against the latest
+ * exam answerKeys & scoring config, persists them, and returns the updated exam papers.
+ */
+export async function regradeExamPapers(exam: Exam): Promise<GradedPaper[]> {
+  const all = await loadAllPapers();
+  let changed = false;
+  const updatedAll = all.map((p) => {
+    if (p.examId !== exam.id) return p;
+    changed = true;
+    return regradePaperFromDetails(p, exam);
+  });
+  if (changed) {
+    await saveAllPapers(updatedAll);
+  }
+  return updatedAll.filter((p) => p.examId === exam.id);
 }
 
 /**

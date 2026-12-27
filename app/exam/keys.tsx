@@ -11,15 +11,29 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import * as ImageManipulator from 'expo-image-manipulator';
+import * as ImagePicker from 'expo-image-picker';
 import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Button, Chip, SegmentedButtons, Surface, TextInput } from 'react-native-paper';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
-import { loadExams, upsertExam } from '@/storage/storage';
+import { loadExams, regradeExamPapers, upsertExam } from '@/storage/storage';
+import { getTemplateById } from '@/omr/templates';
+import { extractAnswerKeyFromJpeg } from '@/omr/omrEngine';
 import { AnswerKey, Exam, TrueFalseValue } from '@/types';
 
 const SUB_ITEMS: ('a' | 'b' | 'c' | 'd')[] = ['a', 'b', 'c', 'd'];
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
 
 function sanitizePart3Input(raw: string): string {
   // Keep only digits, minus, comma, dot; normalize dot to comma; max 4 chars for 4-col OMR grid
@@ -51,6 +65,7 @@ export default function AnswerKeysScreen() {
   const [newCodeText, setNewCodeText] = useState('');
   const [isDirty, setIsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [scanningKey, setScanningKey] = useState(false);
 
   const allowLeaveRef = useRef(false);
 
@@ -189,6 +204,111 @@ export default function AnswerKeysScreen() {
     ]);
   };
 
+  const processMasterSheetUri = async (uri: string) => {
+    setScanningKey(true);
+    try {
+      const manipulated = await ImageManipulator.manipulateAsync(
+        uri,
+        [{ resize: { width: 1400 } }],
+        { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+      );
+      if (!manipulated.base64) {
+        throw new Error('Không thể đọc dữ liệu ảnh phiếu đáp án.');
+      }
+      const bytes = base64ToUint8Array(manipulated.base64);
+      const tpl = getTemplateById(exam.templateId);
+      const extracted = extractAnswerKeyFromJpeg(bytes, tpl, currentKey.examCode);
+
+      let p1Count = 0;
+      let p2Count = 0;
+      let p3Count = 0;
+
+      updateKey((k) => {
+        for (let q = 1; q <= exam.scoring.part1ActiveCount; q++) {
+          if (extracted.part1[q]) {
+            k.part1[q] = extracted.part1[q];
+            p1Count++;
+          }
+        }
+        for (let q = 1; q <= exam.scoring.part2ActiveCount; q++) {
+          if (extracted.part2[q]) {
+            k.part2[q] = extracted.part2[q];
+            p2Count++;
+          }
+        }
+        for (let q = 1; q <= exam.scoring.part3ActiveCount; q++) {
+          if (extracted.part3[q]) {
+            k.part3[q] = extracted.part3[q];
+            p3Count++;
+          }
+        }
+        return k;
+      });
+
+      Alert.alert(
+        'Đã quét phiếu đáp án',
+        `Mã đề ${currentKey.examCode}: đã điền ${p1Count} câu Phần I, ${p2Count} câu Phần II, ${p3Count} câu Phần III. Hãy kiểm tra lại và nhấn Lưu.`
+      );
+    } catch (err) {
+      Alert.alert(
+        'Không thể quét phiếu đáp án',
+        err instanceof Error
+          ? err.message
+          : 'Vui lòng chụp rõ toàn bộ tờ phiếu đáp án đã tô và đủ sáng.'
+      );
+    } finally {
+      setScanningKey(false);
+    }
+  };
+
+  const handleScanMasterSheet = () => {
+    if (scanningKey) return;
+    Alert.alert(
+      'Quét phiếu đáp án mẫu',
+      `Tự động điền đáp án cho Mã đề ${currentKey.examCode} từ tờ phiếu đã tô sẵn:`,
+      [
+        {
+          text: 'Chụp ảnh bằng Camera',
+          onPress: async () => {
+            try {
+              const perm = await ImagePicker.requestCameraPermissionsAsync();
+              if (!perm.granted) {
+                Alert.alert('Cần quyền Camera', 'Vui lòng cấp quyền Camera để chụp phiếu đáp án.');
+                return;
+              }
+              const res = await ImagePicker.launchCameraAsync({
+                mediaTypes: ['images'],
+                quality: 0.9,
+              });
+              if (!res.canceled && res.assets?.[0]?.uri) {
+                await processMasterSheetUri(res.assets[0].uri);
+              }
+            } catch {
+              Alert.alert('Lỗi camera', 'Không thể mở camera để chụp phiếu đáp án.');
+            }
+          },
+        },
+        {
+          text: 'Chọn ảnh từ thư viện',
+          onPress: async () => {
+            try {
+              const res = await ImagePicker.launchImageLibraryAsync({
+                mediaTypes: ['images'],
+                quality: 0.9,
+              });
+              if (!res.canceled && res.assets?.[0]?.uri) {
+                await processMasterSheetUri(res.assets[0].uri);
+              }
+            } catch {
+              Alert.alert('Lỗi thư viện', 'Không thể mở thư viện ảnh.');
+            }
+          },
+        },
+        { text: 'Hủy', style: 'cancel' },
+      ]
+    );
+  };
+
   const handleQuickPasteP1 = () => {
     const letters = quickPaste.toUpperCase().replace(/[^ABCD]/g, '');
     if (!letters) return;
@@ -224,9 +344,14 @@ export default function AnswerKeysScreen() {
     setSaving(true);
     try {
       await upsertExam(exam);
+      const regraded = await regradeExamPapers(exam);
       setIsDirty(false);
       allowLeaveRef.current = true;
-      Alert.alert('Đã lưu đáp án', 'Đáp án các mã đề đã được lưu thành công.', [
+      const msg =
+        regraded.length > 0
+          ? `Đáp án đã được lưu và tự động chấm lại ${regraded.length} bài thi theo đáp án mới.`
+          : 'Đáp án các mã đề đã được lưu thành công.';
+      Alert.alert('Đã lưu đáp án', msg, [
         { text: 'Chấm bài ngay', onPress: () => router.replace(`/scan/${exam.id}`) },
         { text: 'Đóng', onPress: () => router.back() },
       ]);
@@ -316,6 +441,22 @@ export default function AnswerKeysScreen() {
           </View>
         </ScrollView>
       </Surface>
+
+      {/* Scan Master Answer Sheet Action */}
+      <View style={styles.scanKeyBar}>
+        <Button
+          mode="contained-tonal"
+          onPress={handleScanMasterSheet}
+          loading={scanningKey}
+          disabled={scanningKey}
+          style={styles.scanKeyBtn}
+          contentStyle={styles.scanKeyBtnContent}
+          labelStyle={styles.scanKeyBtnLabel}
+          icon={({ size, color }) => <Ionicons name="scan-outline" size={size} color={color} />}
+        >
+          {scanningKey ? 'Đang quét phiếu đáp án...' : `Quét phiếu đáp án (Mã ${currentKey.examCode})`}
+        </Button>
+      </View>
 
       {/* Section Tabs */}
       {partButtons.length > 1 && (
@@ -527,9 +668,16 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   addCodeInput: { fontSize: 13, minWidth: 62, color: COLORS.text, paddingVertical: 0 },
-  partTabsWrap: {
+  scanKeyBar: {
     paddingHorizontal: SPACING.lg,
     paddingTop: SPACING.md,
+  },
+  scanKeyBtn: { borderRadius: RADIUS.md },
+  scanKeyBtnContent: { height: 42 },
+  scanKeyBtnLabel: { fontSize: 13, fontWeight: '700' },
+  partTabsWrap: {
+    paddingHorizontal: SPACING.lg,
+    paddingTop: SPACING.sm,
     paddingBottom: SPACING.xs,
   },
   scroll: { flex: 1 },

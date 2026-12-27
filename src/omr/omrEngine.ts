@@ -135,8 +135,9 @@ export function findBlackSquareMarkers(img: GrayImage): DarkBlob[] {
   const blobs: DarkBlob[] = [];
   const queue = new Int32Array(sw * sh);
 
-  const minSide = Math.max(4, Math.round(sw * 0.015));
-  const maxSide = Math.round(sw * 0.075);
+  const minDimS = Math.min(sw, sh);
+  const minSide = Math.max(4, Math.round(minDimS * 0.015));
+  const maxSide = Math.round(Math.max(sw, sh) * 0.075);
 
   for (let sy = 0; sy < sh; sy++) {
     for (let sx = 0; sx < sw; sx++) {
@@ -259,21 +260,16 @@ interface AnchorPair {
  * Completely invariant to sheet position, zoom/scale, camera aspect ratio, rotation (0/90/180/270°
  * plus ±30° perspective tilt), and clutter (pens, rubber bands, desk edges).
  */
-function matchLhcAnchorLadder(
-  blobs: DarkBlob[],
-  imgW: number,
-  imgH: number
-): { rows: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair]; score: number } | null {
-  const minDim = Math.min(imgW, imgH);
-  const maxDim = Math.max(imgW, imgH);
-
-  // Prefer true fiducial-sized solid squares over smaller filled pencil bubbles.
-  // Compute upper-quartile marker size so 10 real fiducials stay cleanly separated from small bubbles.
-  const strongBlobs = blobs.filter(
-    (b) => Math.min(b.width, b.height) >= minDim * 0.017 && b.fillRatio >= 0.70
-  );
-  const pool = strongBlobs.length >= 10 ? strongBlobs : blobs;
-  if (pool.length < 10) return null;
+function matchLhcAnchorLadderInPool(
+  pool: DarkBlob[],
+  minDim: number,
+  maxDim: number
+): {
+  rows: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair];
+  score: number;
+  matchedCount: number;
+} | null {
+  if (pool.length < 9) return null;
 
   // Build directed candidate pairs (left -> right) for every pair with plausible row width & size match
   const allPairs: AnchorPair[] = [];
@@ -303,13 +299,14 @@ function matchLhcAnchorLadder(
     }
   }
 
-  if (allPairs.length < 5) return null;
+  if (allPairs.length < 4) return null;
 
   // Invariant vertical ratios of the 5 rows from top (SBD) to bottom (Phần III bottom)
   const expectedRatios = [0.0, 0.298, 0.547, 0.699, 1.0];
   let bestResult: {
     rows: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair];
     score: number;
+    matchedCount: number;
   } | null = null;
 
   // Try each pair as a reference direction vector (handles arbitrary rotation & tilt!)
@@ -330,7 +327,7 @@ function matchLhcAnchorLadder(
 
     // Collect pairs roughly parallel to refAngle (±12°)
     const parallel = allPairs.filter((p) => angleDiffRad(p.angle, refAngle) < 0.21);
-    if (parallel.length < 5) continue;
+    if (parallel.length < 4) continue;
 
     // Cluster by similar left-column projection along u (collinearity of left anchors)
     for (let seedIdx = 0; seedIdx < parallel.length; seedIdx++) {
@@ -367,9 +364,9 @@ function matchLhcAnchorLadder(
         }
       }
 
-      if (uniqueRows.length < 5) continue;
+      if (uniqueRows.length < 4) continue;
 
-      // Test all 5-row combinations (usually 5..7 rows total, so < 21 combos!)
+      // Pass 1: Full 5-row (10/10 anchor) match
       const n = Math.min(uniqueRows.length, 9);
       for (let i0 = 0; i0 < n - 4; i0++) {
         for (let i4 = i0 + 4; i4 < n; i4++) {
@@ -437,10 +434,185 @@ function matchLhcAnchorLadder(
           const avgArea =
             picked.reduce((s, r) => s + r.left.area + r.right.area, 0) / 10;
           const sizeBonus = Math.min(18, (Math.sqrt(avgArea) / minDim) * 700);
-          const score = 100 - ratioErr * 280 + avgFill * 12 + sizeBonus - Math.abs(boxAspect - 1.11) * 12;
+          const score =
+            100 - ratioErr * 280 + avgFill * 12 + sizeBonus - Math.abs(boxAspect - 1.11) * 12;
 
-          if (!bestResult || score > bestResult.score) {
-            bestResult = { rows: picked, score };
+          if (!bestResult || bestResult.matchedCount < 10 || score > bestResult.score) {
+            bestResult = { rows: picked, score, matchedCount: 10 };
+          }
+        }
+      }
+
+      // Pass 2: 9/10 anchor recovery (4 locked rows + 1 row with 1 visible marker & 1 interpolated)
+      if (!bestResult || bestResult.matchedCount < 10) {
+        const m = Math.min(uniqueRows.length, 8);
+        for (let missingRow = 0; missingRow < 5; missingRow++) {
+          const presentSlots = [0, 1, 2, 3, 4].filter((s) => s !== missingRow);
+          const slotSpan = expectedRatios[presentSlots[3]] - expectedRatios[presentSlots[0]];
+
+          for (let a = 0; a <= m - 4; a++) {
+            for (let d = a + 3; d < m; d++) {
+              const spanV = uniqueRows[d].v - uniqueRows[a].v;
+              const estTotalH = spanV / slotSpan;
+              const boxAspect = estTotalH / seedWidth;
+              if (boxAspect < 0.78 || boxAspect > 1.55) continue;
+
+              const vOrigin = uniqueRows[a].v - expectedRatios[presentSlots[0]] * estTotalH;
+              const pickSlot = (slot: number, afterIdx: number, beforeIdx: number) => {
+                let bIdx = -1;
+                let bErr = 0.085;
+                for (let k = afterIdx + 1; k < beforeIdx; k++) {
+                  const r = (uniqueRows[k].v - vOrigin) / estTotalH;
+                  const err = Math.abs(r - expectedRatios[slot]);
+                  if (err < bErr) {
+                    bErr = err;
+                    bIdx = k;
+                  }
+                }
+                return { idx: bIdx, err: bErr };
+              };
+
+              const s1 = pickSlot(presentSlots[1], a, d - 1);
+              if (s1.idx < 0) continue;
+              const s2 = pickSlot(presentSlots[2], s1.idx, d);
+              if (s2.idx < 0) continue;
+
+              const lockedIdx = [a, s1.idx, s2.idx, d];
+              const lockedPairs = lockedIdx.map((idx) => uniqueRows[idx].pair);
+              const usedIds = new Set<string>();
+              let dup = false;
+              for (const row of lockedPairs) {
+                const lid = `${row.left.cx},${row.left.cy}`;
+                const rid = `${row.right.cx},${row.right.cy}`;
+                if (usedIds.has(lid) || usedIds.has(rid)) {
+                  dup = true;
+                  break;
+                }
+                usedIds.add(lid);
+                usedIds.add(rid);
+              }
+              if (dup) continue;
+
+              // Linear fit of left and right columns vs normalized ratio t in [0..1]
+              const fitEndpoint = (
+                getter: (p: AnchorPair) => Point2D,
+                targetT: number
+              ): Point2D => {
+                let sumT = 0;
+                let sumTT = 0;
+                let sumX = 0;
+                let sumY = 0;
+                let sumTX = 0;
+                let sumTY = 0;
+                for (let k = 0; k < 4; k++) {
+                  const t = expectedRatios[presentSlots[k]];
+                  const pt = getter(lockedPairs[k]);
+                  sumT += t;
+                  sumTT += t * t;
+                  sumX += pt.x;
+                  sumY += pt.y;
+                  sumTX += t * pt.x;
+                  sumTY += t * pt.y;
+                }
+                const denom = 4 * sumTT - sumT * sumT;
+                if (Math.abs(denom) < 1e-6) return getter(lockedPairs[0]);
+                const mx = (4 * sumTX - sumT * sumX) / denom;
+                const bx = (sumX - mx * sumT) / 4;
+                const my = (4 * sumTY - sumT * sumY) / denom;
+                const by = (sumY - my * sumT) / 4;
+                return { x: mx * targetT + bx, y: my * targetT + by };
+              };
+
+              const targetT = expectedRatios[missingRow];
+              const predL = fitEndpoint((p) => ({ x: p.left.cx, y: p.left.cy }), targetT);
+              const predR = fitEndpoint((p) => ({ x: p.right.cx, y: p.right.cy }), targetT);
+              const searchTol = Math.max(26, seedWidth * 0.11);
+
+              const unusedPool = pool.filter((b) => !usedIds.has(`${b.cx},${b.cy}`));
+              const foundL = pickClosestBlob(unusedPool, predL.x, predL.y, searchTol);
+              const foundR = pickClosestBlob(unusedPool, predR.x, predR.y, searchTol);
+              if (!foundL && !foundR) continue;
+
+              const synthBlob = (pt: Point2D, ref: DarkBlob): DarkBlob => ({
+                cx: pt.x,
+                cy: pt.y,
+                minX: pt.x - ref.width / 2,
+                maxX: pt.x + ref.width / 2,
+                minY: pt.y - ref.height / 2,
+                maxY: pt.y + ref.height / 2,
+                width: ref.width,
+                height: ref.height,
+                area: ref.area,
+                fillRatio: ref.fillRatio,
+              });
+
+              const rowVecX = predR.x - predL.x;
+              const rowVecY = predR.y - predL.y;
+              let recoveredLeft: DarkBlob;
+              let recoveredRight: DarkBlob;
+              if (foundL && foundR && foundL !== foundR) {
+                recoveredLeft = foundL;
+                recoveredRight = foundR;
+              } else if (foundL) {
+                recoveredLeft = foundL;
+                recoveredRight = synthBlob(
+                  { x: foundL.cx + rowVecX, y: foundL.cy + rowVecY },
+                  foundL
+                );
+              } else {
+                recoveredRight = foundR!;
+                recoveredLeft = synthBlob(
+                  { x: foundR!.cx - rowVecX, y: foundR!.cy - rowVecY },
+                  foundR!
+                );
+              }
+
+              const recoveredPair: AnchorPair = {
+                left: recoveredLeft,
+                right: recoveredRight,
+                width: Math.hypot(
+                  recoveredRight.cx - recoveredLeft.cx,
+                  recoveredRight.cy - recoveredLeft.cy
+                ),
+                angle: Math.atan2(
+                  recoveredRight.cy - recoveredLeft.cy,
+                  recoveredRight.cx - recoveredLeft.cx
+                ),
+                midX: (recoveredLeft.cx + recoveredRight.cx) * 0.5,
+                midY: (recoveredLeft.cy + recoveredRight.cy) * 0.5,
+              };
+
+              const fullRows: AnchorPair[] = new Array(5);
+              for (let k = 0; k < 4; k++) {
+                fullRows[presentSlots[k]] = lockedPairs[k];
+              }
+              fullRows[missingRow] = recoveredPair;
+
+              // Verify upright orientation asymmetry: gap(1->2) > gap(2->3)
+              const v1 = fullRows[1].midX * vx + fullRows[1].midY * vy;
+              const v2 = fullRows[2].midX * vx + fullRows[2].midY * vy;
+              const v3 = fullRows[3].midX * vx + fullRows[3].midY * vy;
+              if ((v2 - v1) / estTotalH <= (v3 - v2) / estTotalH + 0.03) continue;
+
+              const matchedCount = foundL && foundR && foundL !== foundR ? 10 : 9;
+              const ratioErr = s1.err + s2.err;
+              const avgFill =
+                lockedPairs.reduce((s, r) => s + r.left.fillRatio + r.right.fillRatio, 0) / 8;
+              const score =
+                88 - ratioErr * 280 + avgFill * 12 - Math.abs(boxAspect - 1.11) * 12;
+
+              if (
+                !bestResult ||
+                matchedCount > bestResult.matchedCount ||
+                (matchedCount === bestResult.matchedCount && score > bestResult.score)
+              ) {
+                bestResult = {
+                  rows: fullRows as [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair],
+                  score,
+                  matchedCount,
+                };
+              }
+            }
           }
         }
       }
@@ -448,6 +620,39 @@ function matchLhcAnchorLadder(
   }
 
   return bestResult;
+}
+
+function matchLhcAnchorLadder(
+  blobs: DarkBlob[],
+  imgW: number,
+  imgH: number
+): {
+  rows: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair];
+  score: number;
+  matchedCount: number;
+} | null {
+  const minDim = Math.min(imgW, imgH);
+  const maxDim = Math.max(imgW, imgH);
+
+  // Try strict fiducial-sized blobs first so filled pencil bubbles never interfere
+  const strongBlobs = blobs.filter(
+    (b) => Math.min(b.width, b.height) >= minDim * 0.017 && b.fillRatio >= 0.70
+  );
+  if (strongBlobs.length >= 9) {
+    const strictMatch = matchLhcAnchorLadderInPool(strongBlobs, minDim, maxDim);
+    if (strictMatch) return strictMatch;
+  }
+
+  // Fallback to slightly more permissive marker pool (e.g. rotated/foreshortened markers with lower fill)
+  const mediumBlobs = blobs.filter(
+    (b) => Math.min(b.width, b.height) >= minDim * 0.016 && b.fillRatio >= 0.60
+  );
+  if (mediumBlobs.length >= 9) {
+    const medMatch = matchLhcAnchorLadderInPool(mediumBlobs, minDim, maxDim);
+    if (medMatch) return medMatch;
+  }
+
+  return matchLhcAnchorLadderInPool(blobs, minDim, maxDim);
 }
 
 /**
@@ -493,7 +698,7 @@ export function detectSheetFiducials(
           { x: r4.right.cx, y: r4.right.cy },
         ],
         isLocked: true,
-        confidence: 1,
+        confidence: matched.matchedCount / 10,
       };
     }
 
@@ -715,43 +920,57 @@ export function readSheetFromJpeg(
       template.fiducialMode === 'lhc_multi_anchor' && fiducials.upperLeft && fiducials.upperRight;
     const H = useUpperSpace ? sbdH : mainH;
 
-    // Unsupervised micro-alignment: find small (du, dv) shift that maximizes peak-vs-median
-    // bubble contrast across all digit columns (handles printer margin & curl variance).
+    // Unsupervised micro-alignment: find small (du, dv, stepX scale) that maximizes
+    // balanced contrast across all digit columns (handles printer margin & curl variance).
     let bestDu = 0;
     let bestDv = 0;
+    let bestStepScale = 1;
     let bestAlignScore = -1;
-    const duRange = useUpperSpace ? [-0.018, -0.012, -0.006, 0, 0.006, 0.012, 0.018] : [0];
-    const dvRange = useUpperSpace ? [-0.016, -0.008, 0, 0.008, 0.016] : [0];
+    const duRange = useUpperSpace
+      ? [-0.024, -0.018, -0.012, -0.006, 0, 0.006, 0.012, 0.018, 0.024]
+      : [0];
+    const dvRange = useUpperSpace ? [-0.018, -0.010, -0.004, 0, 0.006, 0.012, 0.018] : [0];
+    const stepScales = useUpperSpace ? [1.0, 1.06, 1.12] : [1.0];
     const prSbd = grid.radius * approxSheetWidth;
 
-    for (const du of duRange) {
-      for (const dv of dvRange) {
-        let totalContrast = 0;
-        for (let col = 0; col < grid.digits; col++) {
-          let maxS = 0;
-          const colScores: number[] = [];
-          for (let digit = 0; digit < 10; digit++) {
-            const pt = applyHomography(H, grid.originX + du + col * grid.stepX, grid.originY + dv + digit * grid.stepY);
-            const sc = sampleBubbleFillScore(img, pt.x, pt.y, prSbd);
-            colScores.push(sc);
-            if (sc > maxS) maxS = sc;
+    for (const stepScale of stepScales) {
+      const effStepX = grid.stepX * stepScale;
+      for (const du of duRange) {
+        for (const dv of dvRange) {
+          let totalContrast = 0;
+          for (let col = 0; col < grid.digits; col++) {
+            let maxS = 0;
+            const colScores: number[] = [];
+            for (let digit = 0; digit < 10; digit++) {
+              const pt = applyHomography(
+                H,
+                grid.originX + du + col * effStepX,
+                grid.originY + dv + digit * grid.stepY
+              );
+              const sc = sampleBubbleFillScore(img, pt.x, pt.y, prSbd);
+              colScores.push(sc);
+              if (sc > maxS) maxS = sc;
+            }
+            colScores.sort((a, b) => a - b);
+            // Cap per-column contribution so all 6 columns align evenly
+            totalContrast += Math.min(0.28, Math.max(0, maxS - colScores[5]));
           }
-          colScores.sort((a, b) => a - b);
-          totalContrast += Math.max(0, maxS - colScores[5]);
-        }
-        if (totalContrast > bestAlignScore) {
-          bestAlignScore = totalContrast;
-          bestDu = du;
-          bestDv = dv;
+          if (totalContrast > bestAlignScore) {
+            bestAlignScore = totalContrast;
+            bestDu = du;
+            bestDv = dv;
+            bestStepScale = stepScale;
+          }
         }
       }
     }
 
+    const finalStepX = grid.stepX * bestStepScale;
     for (let col = 0; col < grid.digits; col++) {
       const scores: number[] = [];
       const pts: Point2D[] = [];
       for (let digit = 0; digit < 10; digit++) {
-        const u = grid.originX + bestDu + col * grid.stepX;
+        const u = grid.originX + bestDu + col * finalStepX;
         const v = grid.originY + bestDv + digit * grid.stepY;
         const pt = applyHomography(H, u, v);
         pts.push(pt);
@@ -899,7 +1118,7 @@ export function readSheetFromJpeg(
           scores.push(sampleBubbleFillScore(img, pt.x, pt.y, pr));
         }
 
-        const cls = classifyBubbleGroup(scores, 0.165, 0.055);
+        const cls = classifyBubbleGroup(scores, 0.18, 0.075);
         if (cls.isMultiple) {
           hasMultipleInAnyCol = true;
           if (cls.index >= 0) {
@@ -1087,5 +1306,183 @@ export function gradeRawResult(
     overlays,
     confidence: raw.fiducials.confidence,
     gradedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Extracts a structured AnswerKey from a filled master answer sheet photo
+ * so teachers can scan a key sheet to auto-populate Part I / II / III.
+ */
+export function extractAnswerKeyFromJpeg(
+  jpegBytes: Uint8Array,
+  template: SheetTemplate,
+  examCode: string
+): AnswerKey {
+  const { result } = readSheetFromJpeg(jpegBytes, template);
+  const resolvedCode = examCode.trim() || result.examCode || '101';
+
+  const part1: Record<number, string> = {};
+  if (template.part1.enabled) {
+    for (let q = 1; q <= template.part1.totalQuestions; q++) {
+      const val = (result.part1[q] || '').trim().toUpperCase();
+      if (val && val !== 'MULTI') {
+        part1[q] = val;
+      }
+    }
+  }
+
+  const part2: Record<number, Record<'a' | 'b' | 'c' | 'd', TrueFalseValue>> = {};
+  if (template.part2.enabled) {
+    for (let q = 1; q <= template.part2.totalQuestions; q++) {
+      const ans = result.part2[q];
+      if (ans && (ans.a || ans.b || ans.c || ans.d)) {
+        part2[q] = {
+          a: ans.a || '',
+          b: ans.b || '',
+          c: ans.c || '',
+          d: ans.d || '',
+        };
+      }
+    }
+  }
+
+  const part3: Record<number, string> = {};
+  if (template.part3.enabled) {
+    for (let q = 1; q <= template.part3.totalQuestions; q++) {
+      const norm = normalizeShortAnswer(result.part3[q] || '');
+      if (norm && norm !== 'MULTI') {
+        part3[q] = norm;
+      }
+    }
+  }
+
+  return {
+    examCode: resolvedCode,
+    part1,
+    part2,
+    part3,
+  };
+}
+
+/**
+ * Re-computes a GradedPaper's scores and item correctness from its saved
+ * part1Details / part2Details / part3Details against the latest Exam answerKeys & scoring.
+ * Used for both tap-to-fix manual edits and automatic re-grading when answer keys change.
+ */
+export function regradePaperFromDetails(paper: GradedPaper, exam: Exam): GradedPaper {
+  const cleanCode = (paper.examCode || '').trim().toUpperCase();
+  const matchedKey: AnswerKey =
+    exam.answerKeys.find((k) => k.examCode.trim().toUpperCase() === cleanCode) ||
+    exam.answerKeys[0] || {
+      examCode: paper.examCode || '',
+      part1: {},
+      part2: {},
+      part3: {},
+    };
+
+  // Part I
+  const p1Map = new Map<number, Part1ItemResult>();
+  for (const item of paper.part1Details || []) {
+    p1Map.set(item.question, item);
+  }
+  const part1Details: Part1ItemResult[] = [];
+  let part1Score = 0;
+  let part1CorrectCount = 0;
+
+  for (let q = 1; q <= exam.scoring.part1ActiveCount; q++) {
+    const prev = p1Map.get(q);
+    const selected = (prev?.selected || '').trim().toUpperCase();
+    const correct = (matchedKey.part1[q] || '').trim().toUpperCase();
+    const isCorrect = Boolean(correct && selected !== 'MULTI' && selected === correct);
+    const points = isCorrect ? exam.scoring.part1PointsPerQuestion : 0;
+    if (isCorrect) {
+      part1CorrectCount++;
+      part1Score += points;
+    }
+    part1Details.push({ question: q, selected, correct, isCorrect, points });
+  }
+
+  // Part II
+  const p2Map = new Map<number, Part2ItemResult>();
+  for (const item of paper.part2Details || []) {
+    p2Map.set(item.question, item);
+  }
+  const part2Details: Part2ItemResult[] = [];
+  let part2Score = 0;
+  let part2CorrectSubCount = 0;
+  const subKeys: ('a' | 'b' | 'c' | 'd')[] = ['a', 'b', 'c', 'd'];
+
+  for (let q = 1; q <= exam.scoring.part2ActiveCount; q++) {
+    const prev = p2Map.get(q);
+    const selectedObj: Record<'a' | 'b' | 'c' | 'd', TrueFalseValue> = {
+      a: ((prev?.selected?.a || '').trim().toUpperCase() as TrueFalseValue) || '',
+      b: ((prev?.selected?.b || '').trim().toUpperCase() as TrueFalseValue) || '',
+      c: ((prev?.selected?.c || '').trim().toUpperCase() as TrueFalseValue) || '',
+      d: ((prev?.selected?.d || '').trim().toUpperCase() as TrueFalseValue) || '',
+    };
+    const rawCorrect = matchedKey.part2[q] || { a: '', b: '', c: '', d: '' };
+    const correctObj: Record<'a' | 'b' | 'c' | 'd', TrueFalseValue> = {
+      a: ((rawCorrect.a || '').trim().toUpperCase() as TrueFalseValue) || '',
+      b: ((rawCorrect.b || '').trim().toUpperCase() as TrueFalseValue) || '',
+      c: ((rawCorrect.c || '').trim().toUpperCase() as TrueFalseValue) || '',
+      d: ((rawCorrect.d || '').trim().toUpperCase() as TrueFalseValue) || '',
+    };
+
+    let correctSubs = 0;
+    for (const sub of subKeys) {
+      if (correctObj[sub] && selectedObj[sub] === correctObj[sub]) {
+        correctSubs++;
+      }
+    }
+    const pts =
+      correctSubs > 0 ? Number(exam.scoring.part2ProgressivePoints?.[correctSubs - 1]) || 0 : 0;
+    part2CorrectSubCount += correctSubs;
+    part2Score += pts;
+    part2Details.push({
+      question: q,
+      selected: selectedObj,
+      correct: correctObj,
+      correctSubCount: correctSubs,
+      points: pts,
+    });
+  }
+
+  // Part III
+  const p3Map = new Map<number, Part3ItemResult>();
+  for (const item of paper.part3Details || []) {
+    p3Map.set(item.question, item);
+  }
+  const part3Details: Part3ItemResult[] = [];
+  let part3Score = 0;
+  let part3CorrectCount = 0;
+
+  for (let q = 1; q <= exam.scoring.part3ActiveCount; q++) {
+    const prev = p3Map.get(q);
+    const selected = normalizeShortAnswer(prev?.selected || '');
+    const correct = normalizeShortAnswer(matchedKey.part3[q] || '');
+    const isCorrect = Boolean(correct && selected !== 'MULTI' && selected === correct);
+    const points = isCorrect ? exam.scoring.part3PointsPerQuestion : 0;
+    if (isCorrect) {
+      part3CorrectCount++;
+      part3Score += points;
+    }
+    part3Details.push({ question: q, selected, correct, isCorrect, points });
+  }
+
+  const totalScore = Math.round((part1Score + part2Score + part3Score) * 100) / 100;
+
+  return {
+    ...paper,
+    score: totalScore,
+    maxScore: exam.scoring.maxScore,
+    part1Score: Math.round(part1Score * 100) / 100,
+    part2Score: Math.round(part2Score * 100) / 100,
+    part3Score: Math.round(part3Score * 100) / 100,
+    part1CorrectCount,
+    part2CorrectSubCount,
+    part3CorrectCount,
+    part1Details,
+    part2Details,
+    part3Details,
   };
 }

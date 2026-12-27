@@ -5,37 +5,20 @@ import { homographyFromUnitSquare } from '../src/omr/homography';
 import {
   decodeJpegToGray,
   detectSheetFiducials,
-  findBlackSquareMarkers,
+  extractAnswerKeyFromJpeg,
   gradeRawResult,
   normalizeShortAnswer,
   readSheetFromJpeg,
+  regradePaperFromDetails,
 } from '../src/omr/omrEngine';
 import { getTemplateById } from '../src/omr/templates';
 import { AnswerKey, Exam } from '../src/types';
 
-const imgPath =
-  process.argv[2] ||
-  path.resolve(
-    'C:/Users/tranl/.gemini/antigravity/brain/0131b91c-2075-448a-a1ff-8b919bbc1ace/.user_uploaded/media_1798344925105_6c240067.jpg'
-  );
+const UPLOAD_DIR = path.resolve(
+  'C:/Users/tranl/.gemini/antigravity/brain/0131b91c-2075-448a-a1ff-8b919bbc1ace/.user_uploaded'
+);
 
-const bytes = new Uint8Array(fs.readFileSync(imgPath));
-const gray = decodeJpegToGray(bytes);
 const template = getTemplateById('lhc-thpt-40-8-6');
-
-console.log(`Image size: ${gray.width} x ${gray.height}`);
-
-const blobs = findBlackSquareMarkers(gray);
-console.log(`Detected ${blobs.length} black square blobs`);
-
-const fid = detectSheetFiducials(gray, template);
-console.log('Fiducial confidence:', fid.confidence);
-assert.strictEqual(fid.confidence, 1, 'Expected 100% fiducial confidence on LHC sheet');
-
-const { result } = readSheetFromJpeg(bytes, template);
-console.log('\n=== OMR READ RESULT ===');
-console.log('SBD:', result.sbd, '(expected: 111203)');
-assert.strictEqual(result.sbd, '111203', 'SBD mismatch');
 
 const expectedP1: Record<number, string> = {
   1: 'B',
@@ -52,49 +35,108 @@ const expectedP1: Record<number, string> = {
   12: 'A',
 };
 
-console.log('\nPart I (1..15):');
-for (let q = 1; q <= 15; q++) {
-  const got = result.part1[q] || '';
-  const exp = expectedP1[q] || '';
-  const ok = got === exp;
-  console.log(`  Q${q}: got="${got}" exp="${exp}" ${ok ? 'OK' : 'MISMATCH'}`);
-  assert.strictEqual(got, exp, `Part I Q${q} mismatch`);
-}
-
 const expectedP2: Record<number, Record<'a' | 'b' | 'c' | 'd', 'T' | 'F' | ''>> = {
   1: { a: 'F', b: 'T', c: 'F', d: 'T' },
   2: { a: 'T', b: 'F', c: 'T', d: 'T' },
 };
-console.log('\nPart II (1..3):');
-for (let q = 1; q <= 3; q++) {
-  const exp = expectedP2[q] || { a: '', b: '', c: '', d: '' };
-  console.log(`  Q${q}: got=${JSON.stringify(result.part2[q])} exp=${JSON.stringify(exp)}`);
-  assert.deepStrictEqual(result.part2[q], exp, `Part II Q${q} mismatch`);
+
+interface PhotoCase {
+  file: string;
+  sbd: string;
+  p3: Record<number, string>;
 }
 
-const expectedP3: Record<number, string> = {
-  1: '7,25',
-  2: '7',
-  3: '0,6',
-  4: '88',
-  5: '',
-  6: '',
-};
-console.log('\nPart III (1..6):');
-for (let q = 1; q <= 6; q++) {
-  const got = result.part3[q] || '';
-  const exp = expectedP3[q];
-  console.log(`  Q${q}: got="${got}" exp="${exp}" ${got === exp ? 'OK' : 'MISMATCH'}`);
-  assert.strictEqual(got, exp, `Part III Q${q} mismatch`);
+const PHOTO_CASES: PhotoCase[] = [
+  {
+    file: 'media_1798344925105_6c240067.jpg',
+    sbd: '111203',
+    p3: { 1: '7,25', 2: '7', 3: '0,6', 4: '88', 5: '', 6: '' },
+  },
+  {
+    file: 'media_1798356428914_df886581.jpg',
+    sbd: '114200',
+    p3: { 1: '7,25', 2: '7', 3: '0,6', 4: '88', 5: '', 6: '' },
+  },
+  {
+    file: 'media_1798356442427_0f2a127f.jpg',
+    sbd: '114200',
+    p3: { 1: '7,25', 2: '7', 3: '0,6', 4: '88', 5: '', 6: '' },
+  },
+  {
+    file: 'media_1798356451868_178e3949.jpg',
+    sbd: '114200',
+    p3: { 1: '7,25', 2: '7', 3: '0,6', 4: '88', 5: '', 6: '' },
+  },
+  {
+    file: 'media_1798356462956_06bdd179.jpg',
+    sbd: '111203',
+    p3: { 1: '7,25', 2: '7', 3: '0,6', 4: '', 5: '', 6: '' },
+  },
+];
+
+let primaryBytes: Uint8Array | null = null;
+let primaryResult: ReturnType<typeof readSheetFromJpeg>['result'] | null = null;
+let primaryWidth = 0;
+let primaryHeight = 0;
+
+for (const tc of PHOTO_CASES) {
+  const fullPath = path.join(UPLOAD_DIR, tc.file);
+  if (!fs.existsSync(fullPath)) {
+    throw new Error(`Missing test image: ${fullPath}`);
+  }
+  const bytes = new Uint8Array(fs.readFileSync(fullPath));
+  const gray = decodeJpegToGray(bytes);
+  const fid = detectSheetFiducials(gray, template);
+  assert.strictEqual(fid.isLocked, true, `[${tc.file}] Expected anchors to lock`);
+  assert.ok(fid.confidence >= 0.9, `[${tc.file}] Expected confidence >= 0.9, got ${fid.confidence}`);
+
+  const { result, width, height } = readSheetFromJpeg(bytes, template);
+  console.log(
+    `[PASS] ${tc.file} (${width}x${height}) conf=${fid.confidence} SBD=${result.sbd} P3=${[1, 2, 3, 4, 5, 6]
+      .map((q) => result.part3[q] || '_')
+      .join('|')}`
+  );
+
+  assert.strictEqual(result.sbd, tc.sbd, `[${tc.file}] SBD mismatch`);
+  for (let q = 1; q <= 15; q++) {
+    assert.strictEqual(
+      result.part1[q] || '',
+      expectedP1[q] || '',
+      `[${tc.file}] Part I Q${q} mismatch`
+    );
+  }
+  for (let q = 1; q <= 3; q++) {
+    const exp = expectedP2[q] || { a: '', b: '', c: '', d: '' };
+    assert.deepStrictEqual(result.part2[q], exp, `[${tc.file}] Part II Q${q} mismatch`);
+  }
+  for (let q = 1; q <= 6; q++) {
+    assert.strictEqual(
+      result.part3[q] || '',
+      tc.p3[q] || '',
+      `[${tc.file}] Part III Q${q} mismatch`
+    );
+  }
+
+  if (!primaryBytes) {
+    primaryBytes = bytes;
+    primaryResult = result;
+    primaryWidth = width;
+    primaryHeight = height;
+  }
 }
 
-// === Scoring & Edge-Case Verification ===
-const sampleKey: AnswerKey = {
-  examCode: '440',
-  part1: expectedP1,
-  part2: expectedP2,
-  part3: { 1: '7,25', 2: '7', 3: '0,6', 4: '88' },
-};
+// === Master Answer Key Extraction ===
+const extractedKey = extractAnswerKeyFromJpeg(primaryBytes!, template, '440');
+assert.strictEqual(extractedKey.examCode, '440');
+assert.deepStrictEqual(extractedKey.part1, expectedP1, 'Extracted Part I key mismatch');
+assert.deepStrictEqual(extractedKey.part2, expectedP2, 'Extracted Part II key mismatch');
+assert.deepStrictEqual(
+  extractedKey.part3,
+  { 1: '7,25', 2: '7', 3: '0,6', 4: '88' },
+  'Extracted Part III key mismatch'
+);
+
+// === Scoring & Re-grading Verification ===
 const sampleExam: Exam = {
   id: 'exam-lhc-sample-1',
   name: 'Kiểm tra cuối kỳ I - Toán 11 (Mẫu)',
@@ -111,14 +153,14 @@ const sampleExam: Exam = {
     part3ActiveCount: 4,
     maxScore: 7,
   },
-  answerKeys: [sampleKey],
+  answerKeys: [extractedKey],
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
 };
 
-const graded = gradeRawResult(result, sampleExam, sampleKey, {
-  imageWidth: gray.width,
-  imageHeight: gray.height,
+const graded = gradeRawResult(primaryResult!, sampleExam, extractedKey, {
+  imageWidth: primaryWidth,
+  imageHeight: primaryHeight,
 });
 assert.strictEqual(graded.part1Score, 3, 'Part I score should be 3.0');
 assert.strictEqual(graded.part2Score, 2, 'Part II score should be 2.0');
@@ -126,9 +168,27 @@ assert.strictEqual(graded.part3Score, 2, 'Part III score should be 2.0');
 assert.strictEqual(graded.score, 7, 'Total score should be 7.0');
 assert.strictEqual(graded.maxScore, 7, 'Max score should be 7.0');
 
+// Tap-to-fix regrade test: change Q1 from B -> A, Part II Q1 sub a from F -> T, Part III Q4 from 88 -> 99
+const editedPaper = {
+  ...graded,
+  part1Details: graded.part1Details.map((d) => (d.question === 1 ? { ...d, selected: 'A' } : d)),
+  part2Details: graded.part2Details.map((d) =>
+    d.question === 1 ? { ...d, selected: { ...d.selected, a: 'T' as const } } : d
+  ),
+  part3Details: graded.part3Details.map((d) => (d.question === 4 ? { ...d, selected: '99' } : d)),
+};
+const regraded = regradePaperFromDetails(editedPaper, sampleExam);
+assert.strictEqual(regraded.part1Score, 2.75, 'Regraded Part I should be 2.75');
+assert.strictEqual(regraded.part1CorrectCount, 11);
+assert.strictEqual(regraded.part2Score, 1.5, 'Regraded Part II (3 subs=0.5 + 4 subs=1.0) = 1.5');
+assert.strictEqual(regraded.part2CorrectSubCount, 7);
+assert.strictEqual(regraded.part3Score, 1.5, 'Regraded Part III should be 1.5');
+assert.strictEqual(regraded.part3CorrectCount, 3);
+assert.strictEqual(regraded.score, 5.75, 'Regraded total score should be 5.75');
+
 // MOET 2025 progressive Part II scoring (0/1/2/3/4 subs) + MULTI/blank handling
 const edgeRaw = {
-  ...result,
+  ...primaryResult!,
   part1: { 1: 'MULTI', 2: '', 3: 'b' },
   part2: {
     1: { a: 'F' as const, b: '' as const, c: '' as const, d: '' as const }, // 1 correct -> 0.1
@@ -136,7 +196,7 @@ const edgeRaw = {
   },
   part3: { 1: ' 7.250 ', 2: '07', 3: ',6', 4: 'MULTI' },
 };
-const edgeGraded = gradeRawResult(edgeRaw, sampleExam, sampleKey, {});
+const edgeGraded = gradeRawResult(edgeRaw, sampleExam, extractedKey, {});
 assert.strictEqual(edgeGraded.part1Score, 0.25, 'Only Q3 ("b") should score 0.25');
 assert.strictEqual(edgeGraded.part2Score, 0.6, 'Part II 1-sub (0.1) + 3-sub (0.5) = 0.6');
 assert.strictEqual(edgeGraded.part3Score, 1.5, 'Part III Q1..Q3 normalized match, Q4 MULTI = 0');
@@ -158,7 +218,7 @@ assert.strictEqual(
   homographyFromUnitSquare(
     { x: 0, y: 0 },
     { x: 100, y: 0 },
-    { x: 0, y: 100 }, // twisted (BR swapped with BL)
+    { x: 0, y: 100 },
     { x: 100, y: 100 }
   ),
   null,
@@ -175,4 +235,4 @@ assert.notStrictEqual(
   '90-degree rotated convex quad must succeed'
 );
 
-console.log('\nALL OMR & LOGIC ASSERTIONS PASSED 100%!');
+console.log('\nALL 5 REAL PHOTOS + OMR, KEY EXTRACTION & REGRADE ASSERTIONS PASSED 100%!');

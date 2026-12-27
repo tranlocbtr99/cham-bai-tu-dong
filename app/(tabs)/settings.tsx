@@ -23,6 +23,7 @@ import {
   getAppVersionInfo,
   OtaCheckResult,
 } from '@/services/otaService';
+import { speakScoreVietnamese } from '@/services/speechService';
 
 export default function SettingsScreen() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -336,8 +337,37 @@ export default function SettingsScreen() {
 
               <View style={styles.switchRow}>
                 <View style={styles.switchTextWrap}>
-                  <Text style={styles.switchTitle}>Tự động canh khung phiếu</Text>
-                  <Text style={styles.switchDesc}>Hiển thị khung căn 4 góc định vị trên camera</Text>
+                  <Text style={styles.switchTitle}>Đọc to điểm bằng giọng nói (TTS)</Text>
+                  <Text style={styles.switchDesc}>
+                    Đọc điểm tiếng Việt ngay khi chấm xong mỗi phiếu
+                  </Text>
+                  <Button
+                    mode="contained-tonal"
+                    icon="volume-high"
+                    compact
+                    style={styles.ttsTestBtn}
+                    contentStyle={styles.ttsTestBtnContent}
+                    labelStyle={styles.ttsTestBtnLabel}
+                    onPress={() => speakScoreVietnamese(8.75)}
+                  >
+                    Nghe thử
+                  </Button>
+                </View>
+                <Switch
+                  value={settings.soundEnabled}
+                  onValueChange={(v) => updateImmediate('soundEnabled', v)}
+                  color={COLORS.primary}
+                />
+              </View>
+
+              <Divider style={styles.rowDivider} />
+
+              <View style={styles.switchRow}>
+                <View style={styles.switchTextWrap}>
+                  <Text style={styles.switchTitle}>Tự động quét khi khóa mốc</Text>
+                  <Text style={styles.switchDesc}>
+                    Tự chụp & chấm ngay khi camera khóa đủ mốc định vị giống UnT
+                  </Text>
                 </View>
                 <Switch
                   value={settings.autoCapture}
@@ -490,6 +520,19 @@ const styles = StyleSheet.create({
   switchTextWrap: { flex: 1 },
   switchTitle: { fontSize: 14, fontWeight: '700', color: COLORS.text },
   switchDesc: { ...TYPOGRAPHY.caption, color: COLORS.textSecondary, marginTop: 2 },
+  ttsTestBtn: {
+    alignSelf: 'flex-start',
+    marginTop: SPACING.sm,
+    borderRadius: RADIUS.sm,
+  },
+  ttsTestBtnContent: {
+    height: 32,
+  },
+  ttsTestBtnLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    marginVertical: 0,
+  },
   rowDivider: {
     backgroundColor: COLORS.borderLight,
     marginVertical: 4,

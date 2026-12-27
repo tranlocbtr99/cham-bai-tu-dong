@@ -6,6 +6,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput as RNTextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -19,9 +20,17 @@ import { Ionicons } from '@expo/vector-icons';
 import { Button, Surface } from 'react-native-paper';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
-import { addGradedPaper, loadExams, loadSettings, lookupStudentBySbd } from '@/storage/storage';
+import {
+  addGradedPaper,
+  loadAllPapers,
+  loadExams,
+  loadSettings,
+  lookupStudentBySbd,
+  saveAllPapers,
+} from '@/storage/storage';
 import { getTemplateById } from '@/omr/templates';
 import { gradeRawResult, readSheetFromJpeg } from '@/omr/omrEngine';
+import { speakScoreVietnamese } from '@/services/speechService';
 import { Exam, GradedPaper } from '@/types';
 import { AnnotatedSheetView } from '@/components/AnnotatedSheetView';
 
@@ -41,16 +50,23 @@ export default function ScanScreen() {
   const insets = useSafeAreaInsets();
   const cameraRef = useRef<CameraView>(null);
   const processingRef = useRef(false);
+  const autoTickBusyRef = useRef(false);
 
   const [permission, requestPermission] = useCameraPermissions();
   const [exam, setExam] = useState<Exam | null>(null);
   const [selectedCodeIdx, setSelectedCodeIdx] = useState(0);
   const [torch, setTorch] = useState(false);
+  const [autoScan, setAutoScan] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState(true);
   const [isFocused, setIsFocused] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [hapticsEnabled, setHapticsEnabled] = useState(true);
   const [gradedResult, setGradedResult] = useState<GradedPaper | null>(null);
   const [sessionCount, setSessionCount] = useState(0);
+
+  // Quick inline SBD editing inside giant score card
+  const [editingSbd, setEditingSbd] = useState(false);
+  const [sbdDraft, setSbdDraft] = useState('');
 
   useFocusEffect(
     useCallback(() => {
@@ -64,7 +80,11 @@ export default function ScanScreen() {
           }
         });
       }
-      loadSettings().then((s) => setHapticsEnabled(s.hapticsEnabled));
+      loadSettings().then((s) => {
+        setHapticsEnabled(s.hapticsEnabled);
+        setAutoScan(s.autoCapture);
+        setSoundEnabled(s.soundEnabled);
+      });
       return () => {
         setIsFocused(false);
         setTorch(false);
@@ -78,20 +98,47 @@ export default function ScanScreen() {
     };
   }, []);
 
-  const processImageUri = async (uri: string) => {
+  const finalizeGradedPaper = useCallback(
+    async (paper: GradedPaper) => {
+      if (exam) {
+        const studentMatch = lookupStudentBySbd(exam, paper.studentSbd);
+        if (studentMatch) {
+          paper.studentName = studentMatch.fullName;
+        }
+      }
+
+      await addGradedPaper(paper);
+      setSessionCount((c) => c + 1);
+      setEditingSbd(false);
+      setSbdDraft(paper.studentSbd);
+      setGradedResult(paper);
+
+      if (hapticsEnabled) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+      }
+      if (soundEnabled) {
+        speakScoreVietnamese(paper.score, paper.studentName);
+      }
+    },
+    [exam, hapticsEnabled, soundEnabled]
+  );
+
+  const processImageUri = async (uri: string, resizeWidth = 1400, silentOnUnlock = false) => {
     if (!exam) {
-      Alert.alert('Chưa tải xong kỳ thi', 'Vui lòng chờ một giây rồi thử lại.');
+      if (!silentOnUnlock) {
+        Alert.alert('Chưa tải xong kỳ thi', 'Vui lòng chờ một giây rồi thử lại.');
+      }
       return;
     }
     if (processingRef.current) return;
     processingRef.current = true;
-    setProcessing(true);
+    if (!silentOnUnlock) setProcessing(true);
 
     try {
       const manipulated = await ImageManipulator.manipulateAsync(
         uri,
-        [{ resize: { width: 1400 } }],
-        { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        [{ resize: { width: resizeWidth } }],
+        { compress: silentOnUnlock ? 0.85 : 0.9, format: ImageManipulator.SaveFormat.JPEG, base64: true }
       );
 
       if (!manipulated.base64) {
@@ -102,6 +149,14 @@ export default function ScanScreen() {
       const tpl = getTemplateById(exam.templateId);
       const { result, width, height } = readSheetFromJpeg(bytes, tpl);
 
+      if (!result.fiducials.isLocked) {
+        if (silentOnUnlock) return;
+        throw new Error(
+          result.fiducials.lockMessage ||
+            'Không thể khóa các ô vuông định vị trên phiếu. Vui lòng chụp rõ toàn bộ tờ phiếu.'
+        );
+      }
+
       const safeIdx = Math.min(selectedCodeIdx, Math.max(0, exam.answerKeys.length - 1));
       const matchedKey =
         (result.examCode
@@ -111,6 +166,7 @@ export default function ScanScreen() {
         exam.answerKeys[0];
 
       if (!matchedKey) {
+        if (silentOnUnlock) return;
         throw new Error('Kỳ thi chưa có đáp án. Vui lòng nhập đáp án trước khi chấm.');
       }
 
@@ -120,30 +176,64 @@ export default function ScanScreen() {
         imageHeight: height,
       });
 
-      const studentMatch = lookupStudentBySbd(exam, paper.studentSbd);
-      if (studentMatch) {
-        paper.studentName = studentMatch.fullName;
-      }
-
-      await addGradedPaper(paper);
-      setSessionCount((c) => c + 1);
-      setGradedResult(paper);
-
-      if (hapticsEnabled) {
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      }
+      await finalizeGradedPaper(paper);
     } catch (err) {
-      Alert.alert(
-        'Không thể nhận diện phiếu',
-        err instanceof Error
-          ? err.message
-          : 'Vui lòng giữ điện thoại thẳng, đủ sáng và thấy rõ các ô vuông định vị.'
-      );
+      if (!silentOnUnlock) {
+        Alert.alert(
+          'Không thể nhận diện phiếu',
+          err instanceof Error
+            ? err.message
+            : 'Vui lòng giữ điện thoại thẳng, đủ sáng và thấy rõ các ô vuông định vị.'
+        );
+      }
     } finally {
       processingRef.current = false;
-      setProcessing(false);
+      if (!silentOnUnlock) setProcessing(false);
     }
   };
+
+  // Gentle auto-scan continuous loop (1600ms)
+  useEffect(() => {
+    if (
+      !autoScan ||
+      !isFocused ||
+      Boolean(gradedResult) ||
+      !permission?.granted ||
+      !exam ||
+      exam.answerKeys.length === 0
+    ) {
+      return;
+    }
+
+    const timer = setInterval(async () => {
+      if (
+        !cameraRef.current ||
+        processingRef.current ||
+        autoTickBusyRef.current ||
+        Boolean(gradedResult)
+      ) {
+        return;
+      }
+      autoTickBusyRef.current = true;
+      try {
+        const photo = await cameraRef.current.takePictureAsync({
+          quality: 0.65,
+          shutterSound: false,
+          skipProcessing: true,
+        });
+        if (photo?.uri && !processingRef.current) {
+          await processImageUri(photo.uri, 1200, true);
+        }
+      } catch {
+        // Silent retry on next interval
+      } finally {
+        autoTickBusyRef.current = false;
+      }
+    }, 1600);
+
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoScan, isFocused, gradedResult, permission?.granted, exam, selectedCodeIdx, soundEnabled, hapticsEnabled]);
 
   const handleCapture = async () => {
     if (!cameraRef.current || processingRef.current || gradedResult) return;
@@ -156,7 +246,7 @@ export default function ScanScreen() {
       });
       processingRef.current = false;
       if (photo?.uri) {
-        await processImageUri(photo.uri);
+        await processImageUri(photo.uri, 1400, false);
       } else {
         setProcessing(false);
       }
@@ -179,13 +269,32 @@ export default function ScanScreen() {
         quality: 0.9,
       });
       if (!res.canceled && res.assets?.[0]?.uri) {
-        await processImageUri(res.assets[0].uri);
+        await processImageUri(res.assets[0].uri, 1400, false);
       }
     } catch {
       Alert.alert(
         'Không thể mở thư viện ảnh',
         'Vui lòng kiểm tra quyền truy cập ảnh trong Cài đặt.'
       );
+    }
+  };
+
+  const handleSaveInlineSbd = async () => {
+    if (!gradedResult) return;
+    const nextSbd = sbdDraft.trim();
+    const matchedStudent = lookupStudentBySbd(exam, nextSbd);
+    const nextName = matchedStudent?.fullName || gradedResult.studentName;
+
+    try {
+      const all = await loadAllPapers();
+      const updated = all.map((p) =>
+        p.id === gradedResult.id ? { ...p, studentSbd: nextSbd, studentName: nextName } : p
+      );
+      await saveAllPapers(updated);
+      setGradedResult({ ...gradedResult, studentSbd: nextSbd, studentName: nextName });
+      setEditingSbd(false);
+    } catch {
+      Alert.alert('Lỗi', 'Không thể cập nhật SBD.');
     }
   };
 
@@ -258,39 +367,71 @@ export default function ScanScreen() {
               <Text style={styles.hudSub}>Đã chấm phiên này: {sessionCount} bài</Text>
             </View>
 
-            <TouchableOpacity
-              style={[styles.iconCircle, torchActive && styles.iconCircleActive]}
-              onPress={() => setTorch((t) => !t)}
-              hitSlop={8}
-            >
-              <Ionicons name={torchActive ? 'flash' : 'flash-outline'} size={22} color="#FFFFFF" />
-            </TouchableOpacity>
+            <View style={styles.topRightActions}>
+              <TouchableOpacity
+                style={[styles.iconCircle, soundEnabled && styles.iconCircleSoundOn]}
+                onPress={() => setSoundEnabled((s) => !s)}
+                hitSlop={8}
+              >
+                <Ionicons
+                  name={soundEnabled ? 'volume-high' : 'volume-mute'}
+                  size={20}
+                  color="#FFFFFF"
+                />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.iconCircle, torchActive && styles.iconCircleActive]}
+                onPress={() => setTorch((t) => !t)}
+                hitSlop={8}
+              >
+                <Ionicons name={torchActive ? 'flash' : 'flash-outline'} size={20} color="#FFFFFF" />
+              </TouchableOpacity>
+            </View>
           </View>
 
-          {/* Exam Code Selector */}
-          {exam && exam.answerKeys.length > 0 ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.codeStrip}
+          {/* Auto-scan toggle + Exam Code Selector */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.codeStrip}
+          >
+            <TouchableOpacity
+              style={[styles.autoPill, autoScan && styles.autoPillActive]}
+              onPress={() => setAutoScan((a) => !a)}
+              activeOpacity={0.75}
             >
-              <Text style={styles.codeStripLabel}>Mã đề:</Text>
-              {exam.answerKeys.map((k, idx) => {
-                const active = idx === selectedCodeIdx;
-                return (
-                  <TouchableOpacity
-                    key={k.examCode}
-                    style={[styles.codeChip, active && styles.codeChipActive]}
-                    onPress={() => setSelectedCodeIdx(idx)}
-                    activeOpacity={0.75}
-                  >
-                    {active && <Ionicons name="checkmark" size={13} color="#FFFFFF" />}
-                    <Text style={styles.codeChipText}>{k.examCode}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          ) : exam ? (
+              <Ionicons
+                name={autoScan ? 'scan-circle' : 'hand-left-outline'}
+                size={15}
+                color="#FFFFFF"
+              />
+              <Text style={styles.autoPillText}>
+                {autoScan ? 'Tự động quét: BẬT' : 'Tự động quét: TẮT'}
+              </Text>
+            </TouchableOpacity>
+
+            {exam && exam.answerKeys.length > 0 && (
+              <>
+                <Text style={styles.codeStripLabel}>Mã đề:</Text>
+                {exam.answerKeys.map((k, idx) => {
+                  const active = idx === selectedCodeIdx;
+                  return (
+                    <TouchableOpacity
+                      key={k.examCode}
+                      style={[styles.codeChip, active && styles.codeChipActive]}
+                      onPress={() => setSelectedCodeIdx(idx)}
+                      activeOpacity={0.75}
+                    >
+                      {active && <Ionicons name="checkmark" size={13} color="#FFFFFF" />}
+                      <Text style={styles.codeChipText}>{k.examCode}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </>
+            )}
+          </ScrollView>
+
+          {exam && exam.answerKeys.length === 0 && (
             <TouchableOpacity
               style={styles.noKeyBanner}
               onPress={() => router.push({ pathname: '/exam/keys', params: { examId: exam.id } })}
@@ -298,19 +439,23 @@ export default function ScanScreen() {
               <Ionicons name="warning-outline" size={16} color={COLORS.warning} />
               <Text style={styles.noKeyText}>Chưa có đáp án — Nhấn để nhập đáp án</Text>
             </TouchableOpacity>
-          ) : null}
+          )}
         </SafeAreaView>
 
         {/* Alignment Viewfinder Guide */}
         <View style={styles.guideContainer} pointerEvents="none">
-          <View style={styles.guideFrame}>
-            <View style={[styles.corner, styles.cornerTL]} />
-            <View style={[styles.corner, styles.cornerTR]} />
-            <View style={[styles.corner, styles.cornerBL]} />
-            <View style={[styles.corner, styles.cornerBR]} />
+          <View style={[styles.guideFrame, autoScan && styles.guideFrameAuto]}>
+            <View style={[styles.corner, styles.cornerTL, autoScan && styles.cornerAuto]} />
+            <View style={[styles.corner, styles.cornerTR, autoScan && styles.cornerAuto]} />
+            <View style={[styles.corner, styles.cornerBL, autoScan && styles.cornerAuto]} />
+            <View style={[styles.corner, styles.cornerBR, autoScan && styles.cornerAuto]} />
             <View style={styles.guideBadge}>
               <Text style={styles.guideBadgeText}>
-                Đưa toàn bộ phiếu vào khung • Rõ các ô vuông đen
+                {processing
+                  ? 'Đang chấm bài...'
+                  : autoScan
+                  ? 'Đang tìm mốc phiếu... Giữ thẳng & đủ sáng'
+                  : 'Đưa toàn bộ phiếu vào khung • Rõ các ô vuông đen'}
               </Text>
             </View>
           </View>
@@ -353,7 +498,7 @@ export default function ScanScreen() {
         </SafeAreaView>
       </View>
 
-      {/* Instant Giant Score Overlay directly on camera screen (so teacher can write score immediately!) */}
+      {/* Instant Giant Score Overlay directly on camera screen */}
       <Modal
         visible={Boolean(gradedResult)}
         animationType="fade"
@@ -363,134 +508,191 @@ export default function ScanScreen() {
         <View style={styles.modalBackdrop}>
           <Surface style={styles.resultSheet} elevation={5}>
             <View style={styles.dragHandle} />
-            {gradedResult && (() => {
-              const ratio = gradedResult.maxScore > 0 ? gradedResult.score / gradedResult.maxScore : 0;
-              const scoreColor =
-                ratio >= 0.8
-                  ? COLORS.successDark
-                  : ratio >= 0.65
-                  ? COLORS.primaryDark
-                  : ratio >= 0.5
-                  ? COLORS.warningDark
-                  : COLORS.dangerDark;
-              const scoreBg =
-                ratio >= 0.8
-                  ? COLORS.successLight
-                  : ratio >= 0.65
-                  ? COLORS.primarySoft
-                  : ratio >= 0.5
-                  ? COLORS.warningLight
-                  : COLORS.dangerLight;
+            {gradedResult &&
+              (() => {
+                const ratio =
+                  gradedResult.maxScore > 0 ? gradedResult.score / gradedResult.maxScore : 0;
+                const scoreColor =
+                  ratio >= 0.8
+                    ? COLORS.successDark
+                    : ratio >= 0.65
+                    ? COLORS.primaryDark
+                    : ratio >= 0.5
+                    ? COLORS.warningDark
+                    : COLORS.dangerDark;
+                const scoreBg =
+                  ratio >= 0.8
+                    ? COLORS.successLight
+                    : ratio >= 0.65
+                    ? COLORS.primarySoft
+                    : ratio >= 0.5
+                    ? COLORS.warningLight
+                    : COLORS.dangerLight;
+                const sbdIncomplete =
+                  !gradedResult.studentSbd || gradedResult.studentSbd.length < 6;
 
-              return (
-                <>
-                  <ScrollView
-                    contentContainerStyle={styles.resultScroll}
-                    showsVerticalScrollIndicator={false}
-                  >
-                    {/* Hero Giant Score Card */}
-                    <View style={[styles.giantScoreCard, { backgroundColor: scoreBg }]}>
-                      <Text style={[styles.giantLabel, { color: scoreColor }]}>
-                        ĐIỂM BÀI THI • MÃ ĐỀ {gradedResult.examCode}
-                      </Text>
-                      <View style={styles.giantScoreRow}>
-                        <Text style={[styles.giantScoreNum, { color: scoreColor }]}>
-                          {gradedResult.score.toFixed(2)}
-                        </Text>
-                        <Text style={[styles.giantScoreMax, { color: scoreColor }]}>
-                          / {gradedResult.maxScore}
-                        </Text>
-                      </View>
-                      <Text style={styles.giantStudentName} numberOfLines={1}>
-                        {gradedResult.studentName ||
-                          (gradedResult.studentSbd ? `SBD: ${gradedResult.studentSbd}` : 'Chưa rõ SBD')}
-                      </Text>
-                      <Text style={styles.giantStudentMeta}>
-                        SBD: {gradedResult.studentSbd || 'Chưa nhận diện'}
-                        {gradedResult.studentSbd.length > 0 && gradedResult.studentSbd.length < 6
-                          ? ' (thiếu số!)'
-                          : ''}
-                      </Text>
-                    </View>
-
-                    <View style={styles.breakdownRow}>
-                      <View style={styles.breakItem}>
-                        <Text style={styles.breakLabel}>Phần I</Text>
-                        <Text style={styles.breakVal}>{gradedResult.part1Score}đ</Text>
-                        <Text style={styles.breakSub}>{gradedResult.part1CorrectCount} đúng</Text>
-                      </View>
-                      <View style={styles.breakItem}>
-                        <Text style={styles.breakLabel}>Phần II</Text>
-                        <Text style={styles.breakVal}>{gradedResult.part2Score}đ</Text>
-                        <Text style={styles.breakSub}>
-                          {gradedResult.part2CorrectSubCount} ý đúng
-                        </Text>
-                      </View>
-                      <View style={styles.breakItem}>
-                        <Text style={styles.breakLabel}>Phần III</Text>
-                        <Text style={styles.breakVal}>{gradedResult.part3Score}đ</Text>
-                        <Text style={styles.breakSub}>{gradedResult.part3CorrectCount} đúng</Text>
-                      </View>
-                    </View>
-
-                    <AnnotatedSheetView
-                      imageUri={gradedResult.imageUri}
-                      imageWidth={gradedResult.imageWidth}
-                      imageHeight={gradedResult.imageHeight}
-                      overlays={gradedResult.overlays}
-                    />
-
-                    <View style={styles.legendRow}>
-                      <View style={styles.legendItem}>
-                        <View style={[styles.legendDot, { backgroundColor: COLORS.success }]} />
-                        <Text style={styles.legendText}>Đúng</Text>
-                      </View>
-                      <View style={styles.legendItem}>
-                        <View style={[styles.legendDot, { backgroundColor: COLORS.danger }]} />
-                        <Text style={styles.legendText}>Sai</Text>
-                      </View>
-                      <View style={styles.legendItem}>
-                        <View style={[styles.legendDot, { backgroundColor: COLORS.primary }]} />
-                        <Text style={styles.legendText}>Đáp án đúng</Text>
-                      </View>
-                    </View>
-                  </ScrollView>
-
-                  <View
-                    style={[
-                      styles.modalFooter,
-                      { paddingBottom: Math.max(insets.bottom, SPACING.md) },
-                    ]}
-                  >
-                    <Button
-                      mode="outlined"
-                      onPress={() => {
-                        const pid = gradedResult.id;
-                        setGradedResult(null);
-                        router.push(`/paper/${pid}`);
-                      }}
-                      style={styles.detailBtn}
-                      contentStyle={styles.modalBtnContent}
-                      labelStyle={styles.modalBtnLabel}
+                return (
+                  <>
+                    <ScrollView
+                      contentContainerStyle={styles.resultScroll}
+                      showsVerticalScrollIndicator={false}
+                      keyboardShouldPersistTaps="handled"
                     >
-                      Sửa / Chi tiết
-                    </Button>
-                    <Button
-                      mode="contained"
-                      onPress={() => setGradedResult(null)}
-                      style={styles.nextBtn}
-                      contentStyle={styles.modalBtnContent}
-                      labelStyle={styles.modalBtnLabel}
-                      icon={({ size, color }) => (
-                        <Ionicons name="camera" size={size} color={color} />
-                      )}
+                      {/* Hero Giant Score Card */}
+                      <View style={[styles.giantScoreCard, { backgroundColor: scoreBg }]}>
+                        <Text style={[styles.giantLabel, { color: scoreColor }]}>
+                          ĐIỂM BÀI THI • MÃ ĐỀ {gradedResult.examCode}
+                        </Text>
+                        <View style={styles.giantScoreRow}>
+                          <Text style={[styles.giantScoreNum, { color: scoreColor }]}>
+                            {gradedResult.score.toFixed(2)}
+                          </Text>
+                          <Text style={[styles.giantScoreMax, { color: scoreColor }]}>
+                            / {gradedResult.maxScore}
+                          </Text>
+                        </View>
+                        <Text style={styles.giantStudentName} numberOfLines={1}>
+                          {gradedResult.studentName ||
+                            (gradedResult.studentSbd
+                              ? `SBD: ${gradedResult.studentSbd}`
+                              : 'Chưa rõ SBD')}
+                        </Text>
+
+                        {editingSbd ? (
+                          <View style={styles.inlineSbdRow}>
+                            <RNTextInput
+                              style={styles.inlineSbdInput}
+                              value={sbdDraft}
+                              onChangeText={setSbdDraft}
+                              placeholder="Nhập SBD..."
+                              placeholderTextColor={COLORS.textMuted}
+                              keyboardType="number-pad"
+                              autoFocus
+                              returnKeyType="done"
+                              onSubmitEditing={handleSaveInlineSbd}
+                            />
+                            <TouchableOpacity
+                              style={styles.inlineSbdSave}
+                              onPress={handleSaveInlineSbd}
+                            >
+                              <Ionicons name="checkmark" size={18} color="#FFFFFF" />
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={styles.inlineSbdCancel}
+                              onPress={() => setEditingSbd(false)}
+                            >
+                              <Ionicons name="close" size={18} color={COLORS.textSecondary} />
+                            </TouchableOpacity>
+                          </View>
+                        ) : (
+                          <TouchableOpacity
+                            style={[
+                              styles.sbdPillRow,
+                              sbdIncomplete && styles.sbdPillRowWarn,
+                            ]}
+                            onPress={() => {
+                              setSbdDraft(gradedResult.studentSbd);
+                              setEditingSbd(true);
+                            }}
+                            activeOpacity={0.75}
+                          >
+                            <Text style={styles.giantStudentMeta}>
+                              SBD: {gradedResult.studentSbd || 'Chưa nhận diện'}
+                              {gradedResult.studentSbd.length > 0 &&
+                              gradedResult.studentSbd.length < 6
+                                ? ' (thiếu số)'
+                                : ''}
+                            </Text>
+                            <Ionicons name="pencil" size={14} color={scoreColor} />
+                            <Text style={[styles.editSbdLabel, { color: scoreColor }]}>
+                              Sửa SBD
+                            </Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+
+                      <View style={styles.breakdownRow}>
+                        <View style={styles.breakItem}>
+                          <Text style={styles.breakLabel}>Phần I</Text>
+                          <Text style={styles.breakVal}>{gradedResult.part1Score}đ</Text>
+                          <Text style={styles.breakSub}>
+                            {gradedResult.part1CorrectCount} đúng
+                          </Text>
+                        </View>
+                        <View style={styles.breakItem}>
+                          <Text style={styles.breakLabel}>Phần II</Text>
+                          <Text style={styles.breakVal}>{gradedResult.part2Score}đ</Text>
+                          <Text style={styles.breakSub}>
+                            {gradedResult.part2CorrectSubCount} ý đúng
+                          </Text>
+                        </View>
+                        <View style={styles.breakItem}>
+                          <Text style={styles.breakLabel}>Phần III</Text>
+                          <Text style={styles.breakVal}>{gradedResult.part3Score}đ</Text>
+                          <Text style={styles.breakSub}>
+                            {gradedResult.part3CorrectCount} đúng
+                          </Text>
+                        </View>
+                      </View>
+
+                      <AnnotatedSheetView
+                        imageUri={gradedResult.imageUri}
+                        imageWidth={gradedResult.imageWidth}
+                        imageHeight={gradedResult.imageHeight}
+                        overlays={gradedResult.overlays}
+                      />
+
+                      <View style={styles.legendRow}>
+                        <View style={styles.legendItem}>
+                          <View style={[styles.legendDot, { backgroundColor: COLORS.success }]} />
+                          <Text style={styles.legendText}>Đúng</Text>
+                        </View>
+                        <View style={styles.legendItem}>
+                          <View style={[styles.legendDot, { backgroundColor: COLORS.danger }]} />
+                          <Text style={styles.legendText}>Sai</Text>
+                        </View>
+                        <View style={styles.legendItem}>
+                          <View style={[styles.legendDot, { backgroundColor: COLORS.primary }]} />
+                          <Text style={styles.legendText}>Đáp án đúng</Text>
+                        </View>
+                      </View>
+                    </ScrollView>
+
+                    <View
+                      style={[
+                        styles.modalFooter,
+                        { paddingBottom: Math.max(insets.bottom, SPACING.md) },
+                      ]}
                     >
-                      Chấm bài tiếp
-                    </Button>
-                  </View>
-                </>
-              );
-            })()}
+                      <Button
+                        mode="outlined"
+                        onPress={() => {
+                          const pid = gradedResult.id;
+                          setGradedResult(null);
+                          router.push(`/paper/${pid}`);
+                        }}
+                        style={styles.detailBtn}
+                        contentStyle={styles.modalBtnContent}
+                        labelStyle={styles.modalBtnLabel}
+                      >
+                        Sửa / Chi tiết
+                      </Button>
+                      <Button
+                        mode="contained"
+                        onPress={() => setGradedResult(null)}
+                        style={styles.nextBtn}
+                        contentStyle={styles.modalBtnContent}
+                        labelStyle={styles.modalBtnLabel}
+                        icon={({ size, color }) => (
+                          <Ionicons name="camera" size={size} color={color} />
+                        )}
+                      >
+                        Chấm bài tiếp
+                      </Button>
+                    </View>
+                  </>
+                );
+              })()}
           </Surface>
         </View>
       </Modal>
@@ -538,16 +740,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: SPACING.lg,
     paddingTop: 6,
   },
+  topRightActions: { flexDirection: 'row', gap: 8 },
   iconCircle: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     backgroundColor: 'rgba(255,255,255,0.18)',
     alignItems: 'center',
     justifyContent: 'center',
   },
+  iconCircleSoundOn: { backgroundColor: COLORS.primary },
   iconCircleActive: { backgroundColor: COLORS.warning },
-  hudTitleBox: { alignItems: 'center', flex: 1, marginHorizontal: 10 },
+  hudTitleBox: { alignItems: 'center', flex: 1, marginHorizontal: 8 },
   hudTitle: { color: '#FFFFFF', fontSize: 15, fontWeight: '800' },
   hudSub: { color: '#CBD5E1', fontSize: 12, marginTop: 1 },
   codeStrip: {
@@ -556,7 +760,23 @@ const styles = StyleSheet.create({
     gap: 8,
     alignItems: 'center',
   },
-  codeStripLabel: { color: '#E2E8F0', fontSize: 12, fontWeight: '700' },
+  autoPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: RADIUS.full,
+    backgroundColor: 'rgba(255,255,255,0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.25)',
+  },
+  autoPillActive: {
+    backgroundColor: COLORS.primary,
+    borderColor: '#60A5FA',
+  },
+  autoPillText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
+  codeStripLabel: { color: '#E2E8F0', fontSize: 12, fontWeight: '700', marginLeft: 2 },
   codeChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -603,12 +823,18 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingBottom: 14,
   },
+  guideFrameAuto: {
+    borderColor: 'rgba(16, 185, 129, 0.65)',
+  },
   corner: {
     position: 'absolute',
     width: 28,
     height: 28,
     borderColor: '#38BDF8',
     borderWidth: 4,
+  },
+  cornerAuto: {
+    borderColor: '#10B981',
   },
   cornerTL: {
     top: -2,
@@ -711,29 +937,62 @@ const styles = StyleSheet.create({
     color: COLORS.text,
     marginTop: 4,
   },
+  sbdPillRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: RADIUS.full,
+    backgroundColor: 'rgba(255,255,255,0.65)',
+  },
+  sbdPillRowWarn: {
+    borderWidth: 1,
+    borderColor: COLORS.warning,
+  },
   giantStudentMeta: {
     fontSize: 13,
     fontWeight: '600',
     color: COLORS.textSecondary,
-    marginTop: 2,
   },
-  resultTop: {
+  editSbdLabel: { fontSize: 12, fontWeight: '800' },
+  inlineSbdRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 6,
+    marginTop: 8,
+    width: '100%',
+    maxWidth: 260,
   },
-  resultLabel: { fontSize: 11, fontWeight: '800', color: COLORS.primary, letterSpacing: 0.6 },
-  resultSbd: { fontSize: 16, fontWeight: '800', color: COLORS.text, marginTop: 2 },
-  bigScorePill: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    backgroundColor: COLORS.successLight,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: RADIUS.lg,
+  inlineSbdInput: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: COLORS.primary,
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.text,
   },
-  bigScoreText: { fontSize: 26, fontWeight: '900', color: COLORS.successDark },
-  bigScoreMax: { fontSize: 13, fontWeight: '700', color: COLORS.successDark, marginLeft: 2 },
+  inlineSbdSave: {
+    width: 34,
+    height: 34,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineSbdCancel: {
+    width: 34,
+    height: 34,
+    borderRadius: RADIUS.md,
+    backgroundColor: 'rgba(255,255,255,0.8)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   breakdownRow: { flexDirection: 'row', gap: 8 },
   breakItem: {
     flex: 1,

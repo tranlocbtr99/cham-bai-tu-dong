@@ -7,20 +7,38 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput as RNTextInput,
+  TouchableOpacity,
   View,
 } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import { useLocalSearchParams } from 'expo-router';
+import { Ionicons } from '@expo/vector-icons';
 import { Button, Surface, Switch, TextInput } from 'react-native-paper';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
-import { loadAllPapers, saveAllPapers } from '@/storage/storage';
-import { GradedPaper, Part1ItemResult, TrueFalseValue } from '@/types';
+import { loadAllPapers, loadExams, saveAllPapers } from '@/storage/storage';
+import { regradePaperFromDetails } from '@/omr/omrEngine';
+import { Exam, GradedPaper, Part1ItemResult, TrueFalseValue } from '@/types';
 import { AnnotatedSheetView } from '@/components/AnnotatedSheetView';
+
+const P1_CYCLE = ['A', 'B', 'C', 'D', ''];
+const TF_CYCLE: TrueFalseValue[] = ['T', 'F', ''];
 
 function formatTF(val: TrueFalseValue): string {
   if (val === 'T') return 'Đ';
   if (val === 'F') return 'S';
   return '—';
+}
+
+function nextP1Option(curr: string): string {
+  const idx = P1_CYCLE.indexOf(curr);
+  return idx >= 0 ? P1_CYCLE[(idx + 1) % P1_CYCLE.length] : 'A';
+}
+
+function nextTFOption(curr: TrueFalseValue): TrueFalseValue {
+  const idx = TF_CYCLE.indexOf(curr);
+  return idx >= 0 ? TF_CYCLE[(idx + 1) % TF_CYCLE.length] : 'T';
 }
 
 function chunkIntoRows<T>(items: T[], size: number): T[][] {
@@ -35,24 +53,31 @@ export default function PaperDetailScreen() {
   const { paperId } = useLocalSearchParams<{ paperId: string }>();
   const insets = useSafeAreaInsets();
   const [paper, setPaper] = useState<GradedPaper | null>(null);
+  const [exam, setExam] = useState<Exam | null>(null);
   const [loading, setLoading] = useState(true);
   const [showOverlays, setShowOverlays] = useState(true);
   const [sbd, setSbd] = useState('');
   const [studentName, setStudentName] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
 
+  // Inline Part III editing
+  const [editingP3Question, setEditingP3Question] = useState<number | null>(null);
+  const [p3Draft, setP3Draft] = useState('');
+
   useEffect(() => {
     if (!paperId) {
       setLoading(false);
       return;
     }
-    loadAllPapers()
-      .then((all) => {
-        const found = all.find((p) => p.id === paperId) || null;
+    Promise.all([loadAllPapers(), loadExams()])
+      .then(([allPapers, allExams]) => {
+        const found = allPapers.find((p) => p.id === paperId) || null;
         setPaper(found);
         if (found) {
           setSbd(found.studentSbd);
           setStudentName(found.studentName || '');
+          const parentExam = allExams.find((e) => e.id === found.examId) || null;
+          setExam(parentExam);
         }
       })
       .finally(() => setLoading(false));
@@ -66,6 +91,47 @@ export default function PaperDetailScreen() {
   const metaChanged =
     paper !== null &&
     (sbd.trim() !== paper.studentSbd || studentName.trim() !== (paper.studentName || ''));
+
+  const persistRegradedPaper = async (draft: GradedPaper) => {
+    const nextPaper = exam ? regradePaperFromDetails(draft, exam) : draft;
+    setPaper(nextPaper);
+    Haptics.selectionAsync().catch(() => {});
+    try {
+      const all = await loadAllPapers();
+      const updated = all.map((p) => (p.id === nextPaper.id ? nextPaper : p));
+      await saveAllPapers(updated);
+    } catch {
+      Alert.alert('Lỗi lưu thay đổi', 'Không thể lưu bài chấm đã chỉnh sửa.');
+    }
+  };
+
+  const handleTapPart1Cell = (question: number) => {
+    if (!paper) return;
+    const nextDetails = paper.part1Details.map((d) =>
+      d.question === question ? { ...d, selected: nextP1Option(d.selected) } : d
+    );
+    persistRegradedPaper({ ...paper, part1Details: nextDetails });
+  };
+
+  const handleTapPart2Sub = (question: number, sub: 'a' | 'b' | 'c' | 'd') => {
+    if (!paper) return;
+    const nextDetails = paper.part2Details.map((d) =>
+      d.question === question
+        ? { ...d, selected: { ...d.selected, [sub]: nextTFOption(d.selected[sub] || '') } }
+        : d
+    );
+    persistRegradedPaper({ ...paper, part2Details: nextDetails });
+  };
+
+  const handleSavePart3Edit = (question: number) => {
+    if (!paper) return;
+    const cleaned = p3Draft.trim().replace(/\./g, ',');
+    const nextDetails = paper.part3Details.map((d) =>
+      d.question === question ? { ...d, selected: cleaned } : d
+    );
+    setEditingP3Question(null);
+    persistRegradedPaper({ ...paper, part3Details: nextDetails });
+  };
 
   const handleSaveMeta = async () => {
     if (!paper || savingMeta) return;
@@ -197,16 +263,21 @@ export default function PaperDetailScreen() {
 
         {paper.part1Details.length > 0 && (
           <Surface style={styles.card} elevation={1}>
-            <Text style={styles.cardTitle}>
-              Phần I — Trắc nghiệm ABCD ({paper.part1CorrectCount}/{paper.part1Details.length} đúng)
-            </Text>
+            <View style={styles.cardTitleRow}>
+              <Text style={styles.cardTitle}>
+                Phần I — ABCD ({paper.part1CorrectCount}/{paper.part1Details.length} đúng)
+              </Text>
+              <Text style={styles.tapHint}>Chạm ô để sửa</Text>
+            </View>
             <View style={styles.gridRows}>
               {part1Rows.map((row, rowIdx) => (
                 <View key={rowIdx} style={styles.gridRow}>
                   {row.map((d) => (
-                    <View
+                    <TouchableOpacity
                       key={d.question}
                       style={[styles.cell, d.isCorrect ? styles.cellOk : styles.cellWrong]}
+                      onPress={() => handleTapPart1Cell(d.question)}
+                      activeOpacity={0.7}
                     >
                       <Text style={styles.cellQ}>C{d.question}</Text>
                       <Text
@@ -218,7 +289,7 @@ export default function PaperDetailScreen() {
                       >
                         {d.selected === 'MULTI' ? '2+' : d.selected || '—'} / {d.correct || '?'}
                       </Text>
-                    </View>
+                    </TouchableOpacity>
                   ))}
                   {row.length < 4 &&
                     Array.from({ length: 4 - row.length }).map((_, fillerIdx) => (
@@ -232,7 +303,10 @@ export default function PaperDetailScreen() {
 
         {paper.part2Details.length > 0 && (
           <Surface style={styles.card} elevation={1}>
-            <Text style={styles.cardTitle}>Phần II — Đúng / Sai</Text>
+            <View style={styles.cardTitleRow}>
+              <Text style={styles.cardTitle}>Phần II — Đúng / Sai</Text>
+              <Text style={styles.tapHint}>Chạm ý a–d để đổi Đ/S</Text>
+            </View>
             {paper.part2Details.map((d) => (
               <View key={d.question} style={styles.p2Line}>
                 <Text style={styles.p2Q}>Câu {d.question}</Text>
@@ -242,9 +316,11 @@ export default function PaperDetailScreen() {
                     const cor = d.correct[k] || '';
                     const isOk = Boolean(cor && sel === cor);
                     return (
-                      <View
+                      <TouchableOpacity
                         key={k}
                         style={[styles.tfMini, isOk ? styles.tfMiniOk : styles.tfMiniWrong]}
+                        onPress={() => handleTapPart2Sub(d.question, k)}
+                        activeOpacity={0.7}
                       >
                         <Text
                           style={[
@@ -255,7 +331,7 @@ export default function PaperDetailScreen() {
                           {k}:{formatTF(sel)}
                           {!isOk && cor ? `/${formatTF(cor)}` : ''}
                         </Text>
-                      </View>
+                      </TouchableOpacity>
                     );
                   })}
                 </View>
@@ -267,24 +343,61 @@ export default function PaperDetailScreen() {
 
         {paper.part3Details.length > 0 && (
           <Surface style={styles.card} elevation={1}>
-            <Text style={styles.cardTitle}>Phần III — Trả lời ngắn</Text>
-            {paper.part3Details.map((d) => (
-              <View key={d.question} style={styles.p2Line}>
-                <Text style={styles.p2Q}>Câu {d.question}</Text>
-                <Text style={styles.p3Ans}>
-                  Tô: <Text style={styles.p3AnsBold}>{d.selected || 'Trống'}</Text> • Đáp án:{' '}
-                  <Text style={styles.p3AnsBold}>{d.correct || '?'}</Text>
-                </Text>
-                <Text
-                  style={[
-                    styles.p2Pts,
-                    { color: d.isCorrect ? COLORS.successDark : COLORS.danger },
-                  ]}
-                >
-                  {d.isCorrect ? `+${d.points}đ` : '0đ'}
-                </Text>
-              </View>
-            ))}
+            <View style={styles.cardTitleRow}>
+              <Text style={styles.cardTitle}>Phần III — Trả lời ngắn</Text>
+              <Text style={styles.tapHint}>Chạm dòng để sửa</Text>
+            </View>
+            {paper.part3Details.map((d) => {
+              const isEditing = editingP3Question === d.question;
+              return (
+                <View key={d.question} style={styles.p2Line}>
+                  <Text style={styles.p2Q}>Câu {d.question}</Text>
+                  {isEditing ? (
+                    <View style={styles.p3EditRow}>
+                      <RNTextInput
+                        style={styles.p3EditInput}
+                        value={p3Draft}
+                        onChangeText={setP3Draft}
+                        placeholder="VD: 7,25"
+                        placeholderTextColor={COLORS.textMuted}
+                        autoFocus
+                        returnKeyType="done"
+                        onSubmitEditing={() => handleSavePart3Edit(d.question)}
+                      />
+                      <TouchableOpacity
+                        style={styles.p3SaveBtn}
+                        onPress={() => handleSavePart3Edit(d.question)}
+                      >
+                        <Ionicons name="checkmark" size={16} color="#FFFFFF" />
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <TouchableOpacity
+                      style={styles.p3TapArea}
+                      onPress={() => {
+                        setEditingP3Question(d.question);
+                        setP3Draft(d.selected || '');
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <Text style={styles.p3Ans}>
+                        Tô: <Text style={styles.p3AnsBold}>{d.selected || 'Trống'}</Text> • Đáp án:{' '}
+                        <Text style={styles.p3AnsBold}>{d.correct || '?'}</Text>
+                      </Text>
+                      <Ionicons name="pencil-outline" size={14} color={COLORS.textMuted} />
+                    </TouchableOpacity>
+                  )}
+                  <Text
+                    style={[
+                      styles.p2Pts,
+                      { color: d.isCorrect ? COLORS.successDark : COLORS.danger },
+                    ]}
+                  >
+                    {d.isCorrect ? `+${d.points}đ` : '0đ'}
+                  </Text>
+                </View>
+              );
+            })}
           </Surface>
         )}
       </ScrollView>
@@ -321,7 +434,14 @@ const styles = StyleSheet.create({
     borderColor: COLORS.border,
     gap: 10,
   },
-  cardTitle: { fontSize: 15, fontWeight: '800', color: COLORS.text },
+  cardTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  cardTitle: { fontSize: 15, fontWeight: '800', color: COLORS.text, flexShrink: 1 },
+  tapHint: { fontSize: 11, fontWeight: '700', color: COLORS.primary },
   overlayHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   switchWrap: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   switchLabel: { fontSize: 12, color: COLORS.textSecondary, fontWeight: '600' },
@@ -355,14 +475,47 @@ const styles = StyleSheet.create({
   p2Q: { fontSize: 13, fontWeight: '800', color: COLORS.text, width: 48 },
   p2Chips: { flex: 1, flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
   tfMini: {
-    paddingHorizontal: 6,
-    paddingVertical: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
     borderRadius: RADIUS.xs,
   },
   tfMiniOk: { backgroundColor: COLORS.successLight },
   tfMiniWrong: { backgroundColor: COLORS.dangerLight },
   tfMiniText: { fontSize: 11, fontWeight: '700' },
+  p3TapArea: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
   p3Ans: { flex: 1, fontSize: 12, color: COLORS.textSecondary },
   p3AnsBold: { fontWeight: '700', color: COLORS.text },
-  p2Pts: { fontSize: 13, fontWeight: '800', color: COLORS.successDark, minWidth: 44, textAlign: 'right' },
+  p3EditRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  p3EditInput: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.primary,
+    borderRadius: RADIUS.sm,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.text,
+  },
+  p3SaveBtn: {
+    width: 28,
+    height: 28,
+    borderRadius: RADIUS.sm,
+    backgroundColor: COLORS.primary,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  p2Pts: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: COLORS.successDark,
+    minWidth: 44,
+    textAlign: 'right',
+  },
 });

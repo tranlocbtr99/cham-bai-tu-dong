@@ -2,7 +2,7 @@
   "expo": {
     "name": "Chấm bài tự động",
     "slug": "cham-bai-tu-dong",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "orientation": "portrait",
     "scheme": "chambaitudong",
     "userInterfaceStyle": "light",
