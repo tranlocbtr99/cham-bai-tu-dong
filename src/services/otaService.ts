@@ -1,5 +1,8 @@
 import Constants from 'expo-constants';
+import * as FileSystem from 'expo-file-system';
+import * as IntentLauncher from 'expo-intent-launcher';
 import * as Updates from 'expo-updates';
+import { Platform } from 'react-native';
 
 export interface OtaCheckResult {
   status: 'up_to_date' | 'update_available' | 'updated' | 'dev_mode' | 'error';
@@ -9,6 +12,8 @@ export interface OtaCheckResult {
   channel?: string;
   latestReleaseUrl?: string;
   latestReleaseTag?: string;
+  apkDownloadUrl?: string;
+  releaseNotes?: string;
 }
 
 export function getAppVersionInfo() {
@@ -72,13 +77,24 @@ async function checkGithubReleaseFallback(
       const data = await res.json();
       const latestTag: string = typeof data?.tag_name === 'string' ? data.tag_name : '';
       if (latestTag && compareSemver(latestTag, currentVersion) > 0) {
+        const assets: { name?: string; browser_download_url?: string }[] = Array.isArray(data?.assets)
+          ? data.assets
+          : [];
+        const apkAsset = assets.find(
+          (a) =>
+            typeof a?.name === 'string' &&
+            a.name.toLowerCase().endsWith('.apk') &&
+            typeof a?.browser_download_url === 'string'
+        );
         return {
           status: 'update_available',
-          message: `Có bản phát hành mới ${latestTag} trên GitHub!`,
+          message: `Có phiên bản mới ${latestTag} trên GitHub!`,
           currentVersion,
           channel,
           latestReleaseTag: latestTag,
           latestReleaseUrl: typeof data?.html_url === 'string' ? data.html_url : undefined,
+          apkDownloadUrl: apkAsset?.browser_download_url,
+          releaseNotes: typeof data?.body === 'string' ? data.body : undefined,
         };
       }
     }
@@ -167,4 +183,64 @@ export async function applyOtaUpdateNow(): Promise<void> {
   if (!__DEV__ && Updates.isEnabled) {
     await Updates.reloadAsync();
   }
+}
+
+/**
+ * Downloads the latest APK directly inside the app and launches Android's package installer.
+ */
+export async function downloadAndInstallApk(
+  apkUrl: string,
+  versionTag: string,
+  onProgress?: (percent: number) => void
+): Promise<void> {
+  if (Platform.OS !== 'android') {
+    throw new Error('Cài đặt APK trực tiếp chỉ hỗ trợ trên thiết bị Android.');
+  }
+
+  const baseDir = FileSystem.cacheDirectory || FileSystem.documentDirectory;
+  if (!baseDir) {
+    throw new Error('Không thể truy cập bộ nhớ tạm để tải bản cập nhật.');
+  }
+
+  const safeTag = versionTag.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const destUri = `${baseDir}ChamBaiTuDong-${safeTag}.apk`;
+
+  // Remove old cached APK with same name if present
+  try {
+    const info = await FileSystem.getInfoAsync(destUri);
+    if (info.exists) {
+      await FileSystem.deleteAsync(destUri, { idempotent: true });
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  const downloadResumable = FileSystem.createDownloadResumable(
+    apkUrl,
+    destUri,
+    {},
+    (progress) => {
+      if (onProgress && progress.totalBytesExpectedToWrite > 0) {
+        const pct = Math.min(
+          100,
+          Math.max(0, Math.round((progress.totalBytesWritten / progress.totalBytesExpectedToWrite) * 100))
+        );
+        onProgress(pct);
+      }
+    }
+  );
+
+  const result = await downloadResumable.downloadAsync();
+  if (!result || result.status !== 200) {
+    throw new Error('Tải file cài đặt thất bại. Vui lòng kiểm tra mạng và thử lại.');
+  }
+
+  onProgress?.(100);
+  const contentUri = await FileSystem.getContentUriAsync(result.uri);
+  await IntentLauncher.startActivityAsync('android.intent.action.VIEW', {
+    data: contentUri,
+    // FLAG_GRANT_READ_URI_PERMISSION (1)
+    flags: 1,
+    type: 'application/vnd.android.package-archive',
+  });
 }

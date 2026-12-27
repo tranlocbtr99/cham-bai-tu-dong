@@ -13,12 +13,13 @@ import {
 import { LinearGradient } from 'expo-linear-gradient';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { Button, Card, Divider, Switch, TextInput } from 'react-native-paper';
+import { Button, Card, Divider, ProgressBar, Switch, TextInput } from 'react-native-paper';
 import { COLORS, LAYOUT, RADIUS, SHADOWS, SPACING, TYPOGRAPHY } from '@/constants/theme';
 import { AppSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from '@/storage/storage';
 import {
   applyOtaUpdateNow,
   checkForOtaUpdate,
+  downloadAndInstallApk,
   getAppVersionInfo,
   OtaCheckResult,
 } from '@/services/otaService';
@@ -26,6 +27,8 @@ import {
 export default function SettingsScreen() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [checkingOta, setCheckingOta] = useState(false);
+  const [downloadingApk, setDownloadingApk] = useState(false);
+  const [downloadPct, setDownloadPct] = useState(0);
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [savedToast, setSavedToast] = useState(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -97,6 +100,24 @@ export default function SettingsScreen() {
     }
   };
 
+  const handleInstallApk = async (apkUrl: string, tag: string) => {
+    if (downloadingApk) return;
+    setDownloadingApk(true);
+    setDownloadPct(0);
+    try {
+      await downloadAndInstallApk(apkUrl, tag, (pct) => setDownloadPct(pct));
+    } catch (err) {
+      Alert.alert(
+        'Không thể tải/cài đặt bản cập nhật',
+        err instanceof Error
+          ? err.message
+          : 'Vui lòng cấp quyền "Cài đặt ứng dụng không rõ nguồn gốc" và thử lại.'
+      );
+    } finally {
+      setDownloadingApk(false);
+    }
+  };
+
   const handleCheckOta = async () => {
     setCheckingOta(true);
     try {
@@ -108,12 +129,28 @@ export default function SettingsScreen() {
           { text: 'Để sau', style: 'cancel' },
           { text: 'Khởi động lại ngay', onPress: () => applyOtaUpdateNow() },
         ]);
-      } else if (res.status === 'update_available' && res.latestReleaseUrl) {
-        const releaseUrl = res.latestReleaseUrl;
-        Alert.alert('Có bản phát hành mới', res.message, [
-          { text: 'Đóng', style: 'cancel' },
-          { text: 'Mở GitHub Releases', onPress: () => openExternalUrl(releaseUrl) },
-        ]);
+      } else if (res.status === 'update_available') {
+        if (Platform.OS === 'android' && res.apkDownloadUrl) {
+          const apkUrl = res.apkDownloadUrl;
+          const tag = res.latestReleaseTag || 'latest';
+          Alert.alert(
+            `Có phiên bản mới ${tag}`,
+            'Bạn muốn tải về và cài đặt trực tiếp ngay trong ứng dụng không?',
+            [
+              { text: 'Để sau', style: 'cancel' },
+              {
+                text: 'Tải & Cài đặt ngay',
+                onPress: () => handleInstallApk(apkUrl, tag),
+              },
+            ]
+          );
+        } else if (res.latestReleaseUrl) {
+          const releaseUrl = res.latestReleaseUrl;
+          Alert.alert('Có bản phát hành mới', res.message, [
+            { text: 'Đóng', style: 'cancel' },
+            { text: 'Mở GitHub Releases', onPress: () => openExternalUrl(releaseUrl) },
+          ]);
+        }
       }
     } catch {
       setOtaResult({
@@ -204,17 +241,59 @@ export default function SettingsScreen() {
                 </View>
               )}
 
+              {downloadingApk && (
+                <View style={styles.progressWrap}>
+                  <Text style={styles.progressLabel}>
+                    Đang tải bản cập nhật {otaResult?.latestReleaseTag || ''}... {downloadPct}%
+                  </Text>
+                  <ProgressBar
+                    progress={downloadPct / 100}
+                    color={COLORS.primary}
+                    style={styles.progressBar}
+                  />
+                </View>
+              )}
+
+              {otaResult?.status === 'update_available' &&
+                Platform.OS === 'android' &&
+                otaResult.apkDownloadUrl && (
+                  <Button
+                    mode="contained"
+                    icon="download"
+                    loading={downloadingApk}
+                    disabled={downloadingApk}
+                    buttonColor={COLORS.successDark}
+                    style={[styles.otaBtn, { marginBottom: SPACING.sm }]}
+                    contentStyle={styles.otaBtnContent}
+                    labelStyle={styles.otaBtnLabel}
+                    onPress={() =>
+                      handleInstallApk(
+                        otaResult.apkDownloadUrl!,
+                        otaResult.latestReleaseTag || 'latest'
+                      )
+                    }
+                  >
+                    {downloadingApk
+                      ? `Đang tải (${downloadPct}%)...`
+                      : `Tải & Cài đặt ${otaResult.latestReleaseTag || ''}`}
+                  </Button>
+                )}
+
               <Button
-                mode="contained"
+                mode={
+                  otaResult?.status === 'update_available' && otaResult.apkDownloadUrl
+                    ? 'outlined'
+                    : 'contained'
+                }
                 icon="refresh"
                 loading={checkingOta}
-                disabled={checkingOta}
+                disabled={checkingOta || downloadingApk}
                 style={styles.otaBtn}
                 contentStyle={styles.otaBtnContent}
                 labelStyle={styles.otaBtnLabel}
                 onPress={handleCheckOta}
               >
-                {checkingOta ? 'Đang kiểm tra bản mới...' : 'Kiểm tra cập nhật OTA'}
+                {checkingOta ? 'Đang kiểm tra bản mới...' : 'Kiểm tra cập nhật'}
               </Button>
 
               <Button
@@ -381,6 +460,9 @@ const styles = StyleSheet.create({
   otaStatusSuccess: { backgroundColor: COLORS.successLight },
   otaStatusError: { backgroundColor: COLORS.dangerLight },
   otaStatusText: { flex: 1, fontSize: 13, lineHeight: 18, fontWeight: '600', color: COLORS.text },
+  progressWrap: { marginBottom: SPACING.md, gap: 6 },
+  progressLabel: { fontSize: 12.5, fontWeight: '700', color: COLORS.primaryDark },
+  progressBar: { height: 8, borderRadius: 4, backgroundColor: COLORS.primaryLight },
   otaBtn: {
     borderRadius: RADIUS.md,
   },

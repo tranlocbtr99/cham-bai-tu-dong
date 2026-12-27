@@ -2,7 +2,7 @@
   "expo": {
     "name": "Chấm bài tự động",
     "slug": "cham-bai-tu-dong",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "orientation": "portrait",
     "scheme": "chambaitudong",
     "userInterfaceStyle": "light",
@@ -29,7 +29,8 @@
       },
       "permissions": [
         "android.permission.CAMERA",
-        "android.permission.READ_MEDIA_IMAGES"
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.REQUEST_INSTALL_PACKAGES"
       ]
     },
     "web": {
