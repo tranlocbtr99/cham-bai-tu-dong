@@ -260,6 +260,59 @@ interface AnchorPair {
  * Completely invariant to sheet position, zoom/scale, camera aspect ratio, rotation (0/90/180/270°
  * plus ±30° perspective tilt), and clutter (pens, rubber bands, desk edges).
  */
+function isValidLhcLadderGeometry(
+  picked: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair],
+  seedWidth: number
+): boolean {
+  // 1. All 5 rows must be nearly parallel (within ±6° of median angle)
+  const angles = picked.map((r) => r.angle).sort((a, b) => a - b);
+  const medianAngle = angles[2];
+  for (const r of picked) {
+    if (angleDiffRad(r.angle, medianAngle) > 0.105) return false;
+  }
+
+  // 2. Left column and right column markers must each be strictly collinear (max perp error <= 4.5% of sheet width)
+  const maxColErr = Math.max(10, seedWidth * 0.045);
+  const checkCollinear = (pts: Point2D[]): boolean => {
+    const p0 = pts[0];
+    const p4 = pts[4];
+    const dx = p4.x - p0.x;
+    const dy = p4.y - p0.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1) return false;
+    for (let i = 1; i < 4; i++) {
+      const dist = Math.abs((pts[i].x - p0.x) * dy - (pts[i].y - p0.y) * dx) / len;
+      if (dist > maxColErr) return false;
+    }
+    return true;
+  };
+  if (!checkCollinear(picked.map((r) => ({ x: r.left.cx, y: r.left.cy })))) return false;
+  if (!checkCollinear(picked.map((r) => ({ x: r.right.cx, y: r.right.cy })))) return false;
+
+  // 3. Adjacent row heights on left vs right must stay balanced (rejects p3Bot jumping up onto filled '7' bubble)
+  const leftGap34 = Math.hypot(
+    picked[4].left.cx - picked[3].left.cx,
+    picked[4].left.cy - picked[3].left.cy
+  );
+  const rightGap34 = Math.hypot(
+    picked[4].right.cx - picked[3].right.cx,
+    picked[4].right.cy - picked[3].right.cy
+  );
+  const gapRatio =
+    leftGap34 > rightGap34
+      ? leftGap34 / Math.max(1, rightGap34)
+      : rightGap34 / Math.max(1, leftGap34);
+  if (gapRatio > 1.24) return false;
+
+  // 4. Overall row-width consistency (rejects trapezoid jumps)
+  const widths = picked.map((r) => r.width);
+  const minW = Math.min(...widths);
+  const maxW = Math.max(...widths);
+  if (maxW / Math.max(1, minW) > 1.32) return false;
+
+  return true;
+}
+
 function matchLhcAnchorLadderInPool(
   pool: DarkBlob[],
   minDim: number,
@@ -426,6 +479,9 @@ function matchLhcAnchorLadderInPool(
           const g12 = (uniqueRows[m2.idx].v - uniqueRows[m1.idx].v) / totalH;
           const g23 = (uniqueRows[m3.idx].v - uniqueRows[m2.idx].v) / totalH;
           if (g12 <= g23 + 0.03) continue;
+
+          // Strict parallelism + left/right column collinearity + left/right bottom gap balance
+          if (!isValidLhcLadderGeometry(picked, seedWidth)) continue;
 
           // Score: lower ratio error + lower angle spread + higher average fillRatio = better!
           const ratioErr = m1.err + m2.err + m3.err;
@@ -594,6 +650,16 @@ function matchLhcAnchorLadderInPool(
               const v3 = fullRows[3].midX * vx + fullRows[3].midY * vy;
               if ((v2 - v1) / estTotalH <= (v3 - v2) / estTotalH + 0.03) continue;
 
+              // Strict parallelism + collinearity guard rejects twisted 9/10 recoveries (e.g. paper_25)
+              if (
+                !isValidLhcLadderGeometry(
+                  fullRows as [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair],
+                  seedWidth
+                )
+              ) {
+                continue;
+              }
+
               const matchedCount = foundL && foundR && foundL !== foundR ? 10 : 9;
               const ratioErr = s1.err + s2.err;
               const avgFill =
@@ -758,14 +824,23 @@ export function detectSheetFiducials(
 }
 
 /**
- * Fast inner-bubble luminance sampler: evaluates a small inner square (0.58 * r)
- * across a 5-point cross (0.22 * r) and returns the darkest core mean luminance.
- * Never samples outside the bubble circle, so vertical table borders & printed digits
- * adjacent to Part III Col 1 / Col 4 cannot contaminate the score.
+ * Tight center-only luminance sampler (0.48 * r square).
+ * Used for Part III & SBD so the printed dark outline rim of empty circles
+ * (at radius 1.0 * r) can NEVER contaminate the score under slight page curl.
+ */
+function sampleBubbleCenterDarkness(img: GrayImage, cx: number, cy: number, r: number): number {
+  const innerR = Math.max(2, Math.round(r * 0.48));
+  return rectMean(img, cx - innerR, cy - innerR, cx + innerR, cy + innerR);
+}
+
+/**
+ * Fast inner-bubble luminance sampler: evaluates a tight inner square (0.48 * r)
+ * across a small 5-point cross (0.14 * r -> total reach 0.62 * r << 1.0 * r) and
+ * returns the darkest core mean luminance. Never touches printed circle rims or borders.
  */
 function sampleBubbleInnerDarkness(img: GrayImage, cx: number, cy: number, r: number): number {
-  const innerR = Math.max(2, Math.round(r * 0.55));
-  const d = Math.max(1, Math.round(r * 0.26));
+  const innerR = Math.max(2, Math.round(r * 0.48));
+  const d = Math.max(1, Math.round(r * 0.14));
   let minMean = rectMean(img, cx - innerR, cy - innerR, cx + innerR, cy + innerR);
   const m1 = rectMean(img, cx + d - innerR, cy - innerR, cx + d + innerR, cy + innerR);
   if (m1 < minMean) minMean = m1;
@@ -794,7 +869,26 @@ function scoreColumnDetrended(innerMeans: number[]): number[] {
       }
     }
     neighbors.sort((a, b) => b - a);
-    const localBg = neighbors.length >= 2 ? neighbors[1] : neighbors[0] ?? innerMeans[i];
+    let localBg = neighbors.length >= 2 ? neighbors[1] : neighbors[0] ?? innerMeans[i];
+
+    // Guard edge rows (row 0 / row n-1) against monotonic shadow gradients:
+    // e.g. empty r9=152 -> r10=131 -> r11=119 must NOT spike r11 to 0.22.
+    if (i === n - 1 && n >= 3) {
+      const adj = innerMeans[n - 2];
+      const prev2 = innerMeans[n - 3];
+      if (adj < prev2 - 4 && adj > localBg * 0.75) {
+        const linearPred = Math.max(80, adj - (prev2 - adj) * 0.5);
+        localBg = Math.min(localBg, linearPred);
+      }
+    } else if (i === 0 && n >= 3) {
+      const adj = innerMeans[1];
+      const next2 = innerMeans[2];
+      if (adj < next2 - 4 && adj > localBg * 0.75) {
+        const linearPred = Math.max(80, adj - (next2 - adj) * 0.5);
+        localBg = Math.min(localBg, linearPred);
+      }
+    }
+
     out[i] = Math.max(0, (localBg - innerMeans[i]) / Math.max(localBg, 80));
   }
   return out;
@@ -1178,10 +1272,10 @@ export function readSheetFromJpeg(
         const v = grid.originY + bestDv + digit * grid.stepY;
         const pt = applyHomography(H, u, v);
         pts.push(pt);
-        innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, prSbd));
+        innerMeans.push(sampleBubbleCenterDarkness(img, pt.x, pt.y, prSbd));
       }
       const scores = scoreColumnDetrended(innerMeans);
-      const cls = classifyBubbleGroup(scores, 0.15, 0.075);
+      const cls = classifyBubbleGroup(scores, 0.145, 0.072);
       if (cls.index >= 0) {
         sbd += String(cls.index);
         bubbleCenters.sbd.push({
@@ -1344,8 +1438,7 @@ export function readSheetFromJpeg(
                   q.originX + du + col * q.stepX,
                   q.originY + dv + rowIdx * q.stepY
                 );
-                const innerR = Math.max(2, Math.round(pr * 0.52));
-                innerMeans.push(rectMean(img, pt.x - innerR, pt.y - innerR, pt.x + innerR, pt.y + innerR));
+                innerMeans.push(sampleBubbleCenterDarkness(img, pt.x, pt.y, pr));
               }
               const sc = scoreColumnDetrended(innerMeans);
               let maxS = 0;
@@ -1388,11 +1481,11 @@ export function readSheetFromJpeg(
           const v = q.originY + bestP3Dv + cand.rowIdx * q.stepY;
           const pt = applyHomography(H, u, v);
           pts.push(pt);
-          innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, pr));
+          innerMeans.push(sampleBubbleCenterDarkness(img, pt.x, pt.y, pr));
         }
 
         const scores = scoreColumnDetrended(innerMeans);
-        const cls = classifyBubbleGroup(scores, 0.19, 0.105);
+        const cls = classifyBubbleGroup(scores, 0.20, 0.11);
         if (cls.isMultiple) {
           hasMultipleInAnyCol = true;
           if (cls.index >= 0) {
@@ -1758,5 +1851,70 @@ export function regradePaperFromDetails(paper: GradedPaper, exam: Exam): GradedP
     part1Details,
     part2Details,
     part3Details,
+  };
+}
+
+/**
+ * Returns the clockwise rotation in degrees (0 | 90 | 180 | 270) needed to make a
+ * detected sheet upright based on its top edge vector (tl -> tr).
+ */
+export function getUprightRotationFromFiducials(
+  fiducials: DetectedFiducials
+): 0 | 90 | 180 | 270 {
+  const [tl, tr] = fiducials.corners;
+  const angleDeg = Math.atan2(tr.y - tl.y, tr.x - tl.x) * (180 / Math.PI);
+  if (angleDeg >= -45 && angleDeg < 45) return 0;
+  if (angleDeg >= 45 && angleDeg < 135) return 270;
+  if (angleDeg >= -135 && angleDeg < -45) return 90;
+  return 180;
+}
+
+/**
+ * Transforms normalized bubble overlays (x, y, r) and image dimensions (width, height)
+ * to match a clockwise Bitmap rotation (`Matrix.postRotate(rotateDeg)`).
+ */
+export function rotateOverlaysAndDimensions(
+  overlays: BubbleOverlayItem[],
+  width: number,
+  height: number,
+  rotateDeg: 0 | 90 | 180 | 270
+): { overlays: BubbleOverlayItem[]; width: number; height: number } {
+  if (rotateDeg === 0) {
+    return { overlays, width, height };
+  }
+  const aspectSwap = width > 0 && height > 0 ? width / height : 1;
+  if (rotateDeg === 90) {
+    return {
+      width: height,
+      height: width,
+      overlays: overlays.map((o) => ({
+        ...o,
+        x: 1 - o.y,
+        y: o.x,
+        r: o.r * aspectSwap,
+      })),
+    };
+  }
+  if (rotateDeg === 180) {
+    return {
+      width,
+      height,
+      overlays: overlays.map((o) => ({
+        ...o,
+        x: 1 - o.x,
+        y: 1 - o.y,
+      })),
+    };
+  }
+  // 270° clockwise
+  return {
+    width: height,
+    height: width,
+    overlays: overlays.map((o) => ({
+      ...o,
+      x: o.y,
+      y: 1 - o.x,
+      r: o.r * aspectSwap,
+    })),
   };
 }

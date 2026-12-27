@@ -1,5 +1,6 @@
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
+import { AppSettings } from '@/storage/storage';
 import { Exam, GradedPaper } from '@/types';
 
 function escapeCsv(val: string | number | null | undefined): string {
@@ -95,4 +96,140 @@ export async function exportExamResultsCsv(exam: Exam, papers: GradedPaper[]): P
   }
 
   return fileUri;
+}
+
+export interface DiagnosticExportProgress {
+  done: number;
+  total: number;
+  copiedImages: number;
+  missingImages: number;
+}
+
+export interface DiagnosticExportResult {
+  directoryUri: string;
+  paperCount: number;
+  examCount: number;
+  copiedImages: number;
+  missingImages: number;
+  jsonUri: string;
+}
+
+function sanitizeSbdForFilename(sbd: string | undefined): string {
+  const clean = (sbd || 'no_sbd').replace(/[^a-zA-Z0-9_-]+/g, '');
+  return clean || 'no_sbd';
+}
+
+/**
+ * Exports all exams, settings, and graded papers (full JSON metadata + all existing JPEG photos)
+ * into a user-selected directory via Android Storage Access Framework (SAF).
+ */
+export async function exportDiagnosticBackup(
+  exams: Exam[],
+  papers: GradedPaper[],
+  settings: AppSettings,
+  onProgress?: (progress: DiagnosticExportProgress) => void
+): Promise<DiagnosticExportResult> {
+  const { StorageAccessFramework } = FileSystem;
+  const permissions = await StorageAccessFramework.requestDirectoryPermissionsAsync();
+  if (!permissions.granted) {
+    throw new Error('CANCELLED');
+  }
+
+  const dirUri = permissions.directoryUri;
+  const total = papers.length;
+  let copiedImages = 0;
+  let missingImages = 0;
+
+  const exportedPapers: Array<
+    GradedPaper & {
+      exportedImageFile: string | null;
+      imageExists: boolean;
+      imageSizeBytes: number;
+    }
+  > = [];
+
+  for (let i = 0; i < papers.length; i++) {
+    const p = papers[i];
+    const seq = String(i + 1).padStart(2, '0');
+    const sbdTag = sanitizeSbdForFilename(p.studentSbd);
+    let exportedImageFile: string | null = null;
+    let imageExists = false;
+    let imageSizeBytes = 0;
+
+    if (p.imageUri) {
+      try {
+        const info = await FileSystem.getInfoAsync(p.imageUri, { size: true });
+        if (info.exists && !info.isDirectory) {
+          imageExists = true;
+          imageSizeBytes = typeof info.size === 'number' ? info.size : 0;
+          const baseName = `paper_${seq}_${sbdTag}`;
+          const b64 = await FileSystem.readAsStringAsync(p.imageUri, {
+            encoding: FileSystem.EncodingType.Base64,
+          });
+          const destUri = await StorageAccessFramework.createFileAsync(
+            dirUri,
+            baseName,
+            'image/jpeg'
+          );
+          await FileSystem.writeAsStringAsync(destUri, b64, {
+            encoding: FileSystem.EncodingType.Base64,
+          });
+          exportedImageFile = `${baseName}.jpg`;
+          copiedImages++;
+        } else {
+          missingImages++;
+        }
+      } catch {
+        missingImages++;
+      }
+    } else {
+      missingImages++;
+    }
+
+    exportedPapers.push({
+      ...p,
+      exportedImageFile,
+      imageExists,
+      imageSizeBytes,
+    });
+
+    onProgress?.({
+      done: i + 1,
+      total,
+      copiedImages,
+      missingImages,
+    });
+  }
+
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    appVersion: '1.0.9',
+    summary: {
+      examCount: exams.length,
+      paperCount: papers.length,
+      copiedImages,
+      missingImages,
+    },
+    settings,
+    exams,
+    papers: exportedPapers,
+  };
+
+  const jsonUri = await StorageAccessFramework.createFileAsync(
+    dirUri,
+    'diagnostic_dump',
+    'application/json'
+  );
+  await FileSystem.writeAsStringAsync(jsonUri, JSON.stringify(payload, null, 2), {
+    encoding: FileSystem.EncodingType.UTF8,
+  });
+
+  return {
+    directoryUri: dirUri,
+    paperCount: papers.length,
+    examCount: exams.length,
+    copiedImages,
+    missingImages,
+    jsonUri,
+  };
 }

@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -11,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as FileSystem from 'expo-file-system';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
@@ -31,9 +33,11 @@ import {
 import { getTemplateById } from '@/omr/templates';
 import {
   detectLiveCornerBoxes,
+  getUprightRotationFromFiducials,
   gradeRawResult,
   LiveCornerDetectionResult,
   readSheetFromJpeg,
+  rotateOverlaysAndDimensions,
 } from '@/omr/omrEngine';
 
 const EMPTY_CORNERS: LiveCornerDetectionResult = {
@@ -56,6 +60,31 @@ function base64ToUint8Array(base64: string): Uint8Array {
     bytes[i] = binaryString.charCodeAt(i);
   }
   return bytes;
+}
+
+function exifOrientationToAngle(exifOrientation: unknown): number | null {
+  const num = Number(exifOrientation);
+  if (num === 1) return 0;
+  if (num === 6) return 90;
+  if (num === 3) return 180;
+  if (num === 8) return 270;
+  return null;
+}
+
+async function persistPaperImage(tempUri: string, paperId: string): Promise<string> {
+  if (!FileSystem.documentDirectory) return tempUri;
+  try {
+    const dir = `${FileSystem.documentDirectory}papers/`;
+    const dirInfo = await FileSystem.getInfoAsync(dir);
+    if (!dirInfo.exists) {
+      await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
+    }
+    const dest = `${dir}${paperId}.jpg`;
+    await FileSystem.copyAsync({ from: tempUri, to: dest });
+    return dest;
+  } catch {
+    return tempUri;
+  }
 }
 
 export default function ScanScreen() {
@@ -141,24 +170,46 @@ export default function ScanScreen() {
   }, []);
 
   /**
-   * Normalizes a camera capture to upright portrait and resizes to targetWidth.
-   * When phone is held flat over a desk, Android CameraX often outputs a 90°-rotated
-   * landscape JPEG (width > height, top of sheet on the right). Rotating 270° restores
-   * upright portrait so 4-corner live detection and AnnotatedSheetView align 1-to-1.
+   * Normalizes a camera capture to upright portrait in a single ImageManipulator pass.
+   * On Android, ExpoCameraView's OrientationEventListener drifts between 0°/90°/180°/270°
+   * when the phone is held flat over a desk; using photo.exif.Orientation eliminates that
+   * drift deterministically. Layer 2 (getUprightRotationFromFiducials) further guarantees
+   * 0° upright display after OMR locks all sheet anchors.
    */
   const prepareImageForOmr = async (
     uri: string,
     targetWidth: number,
     compress: number,
-    fromCamera: boolean
+    fromCamera: boolean,
+    exifOrientation?: unknown
   ) => {
-    let manipulated = await ImageManipulator.manipulateAsync(
-      uri,
-      [{ resize: { width: targetWidth } }],
-      { compress, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-    );
+    const actions: ImageManipulator.Action[] = [];
 
-    if (fromCamera && manipulated.width > manipulated.height) {
+    if (fromCamera && Platform.OS === 'android') {
+      const exifAngle = exifOrientationToAngle(exifOrientation);
+      if (exifAngle !== null) {
+        const extraRotate = (90 - exifAngle + 360) % 360;
+        if (extraRotate !== 0) {
+          actions.push({ rotate: extraRotate });
+        }
+      }
+    }
+
+    actions.push({ resize: { width: targetWidth } });
+
+    let manipulated = await ImageManipulator.manipulateAsync(uri, actions, {
+      compress,
+      format: ImageManipulator.SaveFormat.JPEG,
+      base64: true,
+    });
+
+    // Safe fallback only if OEM did not supply EXIF Orientation
+    if (
+      fromCamera &&
+      Platform.OS === 'android' &&
+      exifOrientationToAngle(exifOrientation) === null &&
+      manipulated.width > manipulated.height
+    ) {
       manipulated = await ImageManipulator.manipulateAsync(
         manipulated.uri,
         [{ rotate: 270 }, { resize: { width: targetWidth } }],
@@ -197,7 +248,8 @@ export default function ScanScreen() {
     resizeWidth = 1400,
     silentOnUnlock = false,
     fromCamera = true,
-    alreadyLocked = false
+    alreadyLocked = false,
+    exifOrientation?: unknown
   ) => {
     const activeExam = examRef.current;
     if (!activeExam) {
@@ -221,7 +273,8 @@ export default function ScanScreen() {
         uri,
         resizeWidth,
         silentOnUnlock ? 0.85 : 0.9,
-        fromCamera
+        fromCamera,
+        exifOrientation
       );
 
       if (!manipulated.base64) {
@@ -261,6 +314,25 @@ export default function ScanScreen() {
         imageWidth: width,
         imageHeight: height,
       });
+
+      // Layer 2: guarantee 0° upright display + rotated overlays using detected fiducials
+      const fixDeg = getUprightRotationFromFiducials(result.fiducials);
+      if (fixDeg !== 0) {
+        const rotated = await ImageManipulator.manipulateAsync(
+          manipulated.uri,
+          [{ rotate: fixDeg }],
+          { compress: 0.88, format: ImageManipulator.SaveFormat.JPEG }
+        );
+        const transformed = rotateOverlaysAndDimensions(paper.overlays, width, height, fixDeg);
+        paper.imageUri = rotated.uri;
+        paper.imageWidth = transformed.width;
+        paper.imageHeight = transformed.height;
+        paper.overlays = transformed.overlays;
+      }
+
+      if (paper.imageUri) {
+        paper.imageUri = await persistPaperImage(paper.imageUri, paper.id);
+      }
 
       await finalizeGradedPaper(paper);
     } catch (err) {
@@ -309,17 +381,19 @@ export default function ScanScreen() {
           quality: 0.78,
           shutterSound: false,
           skipProcessing: false,
+          exif: Platform.OS === 'android',
         });
         if (!photo?.uri || processingRef.current) return;
 
-        const preview = await prepareImageForOmr(photo.uri, 720, 0.75, true);
+        const exifOrientation = photo.exif?.Orientation;
+        const preview = await prepareImageForOmr(photo.uri, 720, 0.75, true, exifOrientation);
         if (!preview.base64 || processingRef.current) return;
 
         const corners = detectLiveCornerBoxes(base64ToUint8Array(preview.base64));
         setCornerState(corners);
 
         if (corners.allLocked && !processingRef.current) {
-          await processImageUri(photo.uri, 1400, true, true, false);
+          await processImageUri(photo.uri, 1400, true, true, false, exifOrientation);
         }
       } catch (err) {
         console.warn('[AutoScan]', err);
@@ -340,9 +414,10 @@ export default function ScanScreen() {
       const photo = await cameraRef.current.takePictureAsync({
         quality: 0.85,
         skipProcessing: false,
+        exif: Platform.OS === 'android',
       });
       if (photo?.uri) {
-        await processImageUri(photo.uri, 1400, false, true, true);
+        await processImageUri(photo.uri, 1400, false, true, true, photo.exif?.Orientation);
       } else {
         processingRef.current = false;
         setProcessing(false);

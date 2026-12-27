@@ -16,7 +16,14 @@ import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Button, Card, Divider, ProgressBar, Switch, TextInput } from 'react-native-paper';
 import { COLORS, LAYOUT, RADIUS, SHADOWS, SPACING, TYPOGRAPHY } from '@/constants/theme';
-import { AppSettings, DEFAULT_SETTINGS, loadSettings, saveSettings } from '@/storage/storage';
+import {
+  AppSettings,
+  DEFAULT_SETTINGS,
+  loadAllPapers,
+  loadExams,
+  loadSettings,
+  saveSettings,
+} from '@/storage/storage';
 import {
   applyOtaUpdateNow,
   checkForOtaUpdate,
@@ -24,6 +31,7 @@ import {
   getAppVersionInfo,
   OtaCheckResult,
 } from '@/services/otaService';
+import { exportDiagnosticBackup } from '@/services/exportService';
 import { speakScoreVietnamese } from '@/services/speechService';
 
 export default function SettingsScreen() {
@@ -34,6 +42,10 @@ export default function SettingsScreen() {
   const [downloadPct, setDownloadPct] = useState(0);
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [savedToast, setSavedToast] = useState(false);
+  const [examCount, setExamCount] = useState(0);
+  const [paperCount, setPaperCount] = useState(0);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [exportProgress, setExportProgress] = useState({ done: 0, total: 0, copied: 0, missing: 0 });
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const versionInfo = getAppVersionInfo();
@@ -48,11 +60,13 @@ export default function SettingsScreen() {
   useFocusEffect(
     useCallback(() => {
       let active = true;
-      loadSettings()
-        .then((loaded) => {
+      Promise.all([loadSettings(), loadExams(), loadAllPapers()])
+        .then(([loaded, exams, papers]) => {
           if (active) {
             settingsRef.current = loaded;
             setSettings(loaded);
+            setExamCount(exams.length);
+            setPaperCount(papers.length);
           }
         })
         .catch(() => {});
@@ -138,6 +152,45 @@ export default function SettingsScreen() {
       );
     } finally {
       setDownloadingApk(false);
+    }
+  };
+
+  const handleExportDiagnostic = async () => {
+    if (exportingBackup) return;
+    if (Platform.OS !== 'android') {
+      Alert.alert('Chưa hỗ trợ', 'Xuất thư mục dữ liệu trực tiếp hiện chỉ hỗ trợ trên Android.');
+      return;
+    }
+    setExportingBackup(true);
+    setExportProgress({ done: 0, total: paperCount, copied: 0, missing: 0 });
+    try {
+      const [exams, papers, latestSettings] = await Promise.all([
+        loadExams(),
+        loadAllPapers(),
+        loadSettings(),
+      ]);
+      const result = await exportDiagnosticBackup(exams, papers, latestSettings, (p) => {
+        setExportProgress({
+          done: p.done,
+          total: p.total,
+          copied: p.copiedImages,
+          missing: p.missingImages,
+        });
+      });
+      Alert.alert(
+        'Đã xuất gói dữ liệu thành công',
+        `Đã lưu ${result.examCount} kỳ thi và ${result.paperCount} bài chấm (diagnostic_dump.json).\nẢnh sao chép: ${result.copiedImages} • Thiếu file ảnh: ${result.missingImages}.`
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === 'CANCELLED') {
+        return;
+      }
+      Alert.alert(
+        'Lỗi xuất dữ liệu',
+        err instanceof Error ? err.message : 'Không thể xuất gói dữ liệu chẩn đoán.'
+      );
+    } finally {
+      setExportingBackup(false);
     }
   };
 
@@ -330,6 +383,51 @@ export default function SettingsScreen() {
                 onPress={() => openExternalUrl(`https://github.com/${versionInfo.githubRepo}`)}
               >
                 github.com/{versionInfo.githubRepo}
+              </Button>
+            </Card.Content>
+          </Card>
+
+          {/* Diagnostic Backup & Export Card */}
+          <Card mode="elevated" elevation={1} style={styles.card}>
+            <Card.Content style={styles.cardContent}>
+              <View style={styles.cardTitleRow}>
+                <Ionicons name="folder-open-outline" size={20} color={COLORS.primary} />
+                <Text style={styles.cardTitle}>Sao lưu & Xuất gói chẩn đoán</Text>
+              </View>
+              <Text style={styles.cardDesc}>
+                Hiện có {examCount} kỳ thi và {paperCount} bài đã chấm. Xuất toàn bộ dữ liệu JSON và
+                ảnh bài làm ra thư mục bạn chọn (ví dụ Download/ChamBai) để sao lưu hoặc kiểm tra lỗi.
+              </Text>
+
+              {exportingBackup && (
+                <View style={styles.progressWrap}>
+                  <Text style={styles.progressLabel}>
+                    Đang xuất bài {exportProgress.done}/{exportProgress.total} (ảnh:{' '}
+                    {exportProgress.copied}, thiếu: {exportProgress.missing})...
+                  </Text>
+                  <ProgressBar
+                    progress={
+                      exportProgress.total > 0 ? exportProgress.done / exportProgress.total : 0
+                    }
+                    color={COLORS.successDark}
+                    style={styles.progressBar}
+                  />
+                </View>
+              )}
+
+              <Button
+                mode="contained-tonal"
+                icon="content-save-move-outline"
+                loading={exportingBackup}
+                disabled={exportingBackup || downloadingApk}
+                style={styles.otaBtn}
+                contentStyle={styles.otaBtnContent}
+                labelStyle={styles.otaBtnLabel}
+                onPress={handleExportDiagnostic}
+              >
+                {exportingBackup
+                  ? `Đang xuất (${exportProgress.done}/${exportProgress.total})...`
+                  : `Xuất gói dữ liệu (${paperCount} bài)`}
               </Button>
             </Card.Content>
           </Card>

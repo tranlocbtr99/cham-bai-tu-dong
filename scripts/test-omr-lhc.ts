@@ -7,10 +7,12 @@ import {
   detectLiveCornerBoxes,
   detectSheetFiducials,
   extractAnswerKeyFromJpeg,
+  getUprightRotationFromFiducials,
   gradeRawResult,
   normalizeShortAnswer,
   readSheetFromJpeg,
   regradePaperFromDetails,
+  rotateOverlaysAndDimensions,
 } from '../src/omr/omrEngine';
 import { getTemplateById } from '../src/omr/templates';
 import { AnswerKey, Exam } from '../src/types';
@@ -240,4 +242,44 @@ assert.notStrictEqual(
 const liveCheck = detectLiveCornerBoxes(primaryBytes!);
 assert.strictEqual(liveCheck.allLocked, true, 'Live 4-corner detector must lock 4/4 on upright LHC sheet');
 
-console.log('\nALL 5 REAL PHOTOS + OMR, LIVE CORNERS, KEY EXTRACTION & REGRADE ASSERTIONS PASSED 100%!');
+// Rotation helper unit tests (0° / 90° / 180° / 270°)
+const makeFid = (tl: { x: number; y: number }, tr: { x: number; y: number }) => ({
+  corners: [tl, tr, { x: 0, y: 0 }, { x: 0, y: 0 }] as [
+    { x: number; y: number },
+    { x: number; y: number },
+    { x: number; y: number },
+    { x: number; y: number },
+  ],
+  isLocked: true,
+  confidence: 1,
+});
+assert.strictEqual(getUprightRotationFromFiducials(makeFid({ x: 100, y: 100 }, { x: 500, y: 100 })), 0);
+assert.strictEqual(getUprightRotationFromFiducials(makeFid({ x: 500, y: 100 }, { x: 500, y: 500 })), 270);
+assert.strictEqual(getUprightRotationFromFiducials(makeFid({ x: 500, y: 500 }, { x: 100, y: 500 })), 180);
+assert.strictEqual(getUprightRotationFromFiducials(makeFid({ x: 100, y: 500 }, { x: 100, y: 100 })), 90);
+
+const testOv = [{ x: 0.2, y: 0.3, r: 0.02, status: 'correct' as const }];
+const r90 = rotateOverlaysAndDimensions(testOv, 1000, 2000, 90);
+assert.strictEqual(r90.width, 2000);
+assert.strictEqual(r90.height, 1000);
+assert.ok(Math.abs(r90.overlays[0].x - 0.7) < 1e-6 && Math.abs(r90.overlays[0].y - 0.2) < 1e-6);
+
+const r180 = rotateOverlaysAndDimensions(testOv, 1000, 2000, 180);
+assert.strictEqual(r180.width, 1000);
+assert.strictEqual(r180.height, 2000);
+assert.ok(Math.abs(r180.overlays[0].x - 0.8) < 1e-6 && Math.abs(r180.overlays[0].y - 0.7) < 1e-6);
+
+const r270 = rotateOverlaysAndDimensions(testOv, 1000, 2000, 270);
+assert.strictEqual(r270.width, 2000);
+assert.strictEqual(r270.height, 1000);
+assert.ok(Math.abs(r270.overlays[0].x - 0.3) < 1e-6 && Math.abs(r270.overlays[0].y - 0.8) < 1e-6);
+
+// Confirm horizontal real photos detect non-zero upright rotation
+for (const horizFile of ['media_1798356428914_df886581.jpg', 'media_1798356442427_0f2a127f.jpg']) {
+  const hb = new Uint8Array(fs.readFileSync(path.join(UPLOAD_DIR, horizFile)));
+  const hRes = readSheetFromJpeg(hb, template).result;
+  const deg = getUprightRotationFromFiducials(hRes.fiducials);
+  assert.ok(deg === 90 || deg === 270, `[${horizFile}] expected 90 or 270 rotation, got ${deg}`);
+}
+
+console.log('\nALL 5 REAL PHOTOS + OMR, LIVE CORNERS, KEY EXTRACTION, ROTATION & REGRADE ASSERTIONS PASSED 100%!');
