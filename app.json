@@ -1,0 +1,72 @@
+{
+  "expo": {
+    "name": "Chấm bài tự động",
+    "slug": "cham-bai-tu-dong",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "chambaitudong",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0F172A"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "vn.lehoangchieu.chambaitudong",
+      "infoPlist": {
+        "NSCameraUsageDescription": "Ứng dụng cần quyền truy cập Camera để quét và chấm nhanh phiếu trả lời trắc nghiệm.",
+        "NSPhotoLibraryUsageDescription": "Ứng dụng cần quyền truy cập Thư viện ảnh để chọn ảnh phiếu trả lời trắc nghiệm."
+      }
+    },
+    "android": {
+      "package": "vn.lehoangchieu.chambaitudong",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0F172A"
+      },
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES"
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Cho phép Chấm bài tự động sử dụng camera để quét phiếu trắc nghiệm."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Cho phép Chấm bài tự động chọn ảnh phiếu trắc nghiệm từ thư viện."
+        }
+      ]
+    ],
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "enabled": true,
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 3000,
+      "url": "https://u.expo.dev/REPLACE_WITH_EAS_PROJECT_ID"
+    },
+    "extra": {
+      "router": {
+        "origin": false
+      },
+      "otaChannel": "production",
+      "githubRepo": "tranlocbtr99/cham-bai-tu-dong"
+    }
+  }
+}

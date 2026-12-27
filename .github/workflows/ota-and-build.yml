@@ -1,0 +1,106 @@
+name: CI, OTA Update & Android Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Chọn tác vụ chạy thủ công'
+        required: true
+        default: 'ota'
+        type: choice
+        options:
+          - ota
+          - build_apk
+
+jobs:
+  typecheck:
+    name: Kiểm tra TypeScript
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Cài đặt dependencies
+        run: npm ci
+
+      - name: Kiểm tra kiểu TypeScript
+        run: npm run typecheck
+
+  eas-ota-update:
+    name: Phát hành cập nhật OTA (EAS Update)
+    needs: typecheck
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.action == 'ota')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Cài đặt EAS CLI
+        uses: expo/expo-github-action@v8
+        if: env.EXPO_TOKEN != ''
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Cài đặt dependencies
+        if: env.EXPO_TOKEN != ''
+        run: npm ci
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Đẩy bản cập nhật OTA lên kênh production
+        if: env.EXPO_TOKEN != ''
+        run: eas update --branch production --message "OTA update from GitHub (${{ github.sha }})" --non-interactive
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Thông báo khi chưa cấu hình EXPO_TOKEN
+        if: env.EXPO_TOKEN == ''
+        run: echo "Chưa thiết lập secret EXPO_TOKEN trong GitHub Settings -> Secrets. Bỏ qua bước đẩy EAS OTA."
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+
+  build-android-apk:
+    name: Build file APK Android (EAS Build)
+    needs: typecheck
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'build_apk'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Cài đặt EAS CLI
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Cài đặt dependencies
+        run: npm ci
+
+      - name: Build Android APK (Preview/Production)
+        run: eas build --platform android --profile production --non-interactive --no-wait
