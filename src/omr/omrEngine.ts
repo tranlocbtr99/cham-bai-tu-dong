@@ -761,7 +761,7 @@ export function detectSheetFiducials(
  * Measures how darkly filled a circular bubble is at pixel (cx, cy) with pixel radius r.
  * Returns a darkness contrast score in [0..1], where > ~0.18 indicates a pencil-filled bubble.
  */
-export function sampleBubbleFillScore(img: GrayImage, cx: number, cy: number, r: number): number {
+function sampleBubbleFillScoreOnce(img: GrayImage, cx: number, cy: number, r: number): number {
   const innerR = Math.max(2, Math.round(r * 0.65));
   const outerR = Math.max(innerR + 4, Math.round(r * 1.9));
 
@@ -774,6 +774,96 @@ export function sampleBubbleFillScore(img: GrayImage, cx: number, cy: number, r:
   // Also consider absolute darkness so empty printed circles (~150-200) don't false-trigger
   const absDarkness = Math.max(0, (175 - innerMean) / 175);
   return Math.max(0, contrast * 0.72 + absDarkness * 0.28);
+}
+
+/**
+ * Measures how darkly filled a circular bubble is at pixel (cx, cy) with pixel radius r.
+ * Evaluates a 5-point cross micro-peak so slightly shifted or curled bubbles still hit
+ * their dark core cleanly (5 O(1) integral-image lookups).
+ */
+export function sampleBubbleFillScore(img: GrayImage, cx: number, cy: number, r: number): number {
+  const d = Math.max(1, Math.round(r * 0.28));
+  let best = sampleBubbleFillScoreOnce(img, cx, cy, r);
+  const s1 = sampleBubbleFillScoreOnce(img, cx + d, cy, r);
+  if (s1 > best) best = s1;
+  const s2 = sampleBubbleFillScoreOnce(img, cx - d, cy, r);
+  if (s2 > best) best = s2;
+  const s3 = sampleBubbleFillScoreOnce(img, cx, cy + d, r);
+  if (s3 > best) best = s3;
+  const s4 = sampleBubbleFillScoreOnce(img, cx, cy - d, r);
+  if (s4 > best) best = s4;
+  return best;
+}
+
+export interface LiveCornerState {
+  locked: boolean;
+  /** Normalized center position inside the corner detection zone [0..1, 0..1] */
+  rx?: number;
+  ry?: number;
+}
+
+export interface LiveCornerDetectionResult {
+  tl: LiveCornerState;
+  tr: LiveCornerState;
+  bl: LiveCornerState;
+  br: LiveCornerState;
+  lockedCount: number;
+  allLocked: boolean;
+}
+
+/**
+ * Fast real-time 4-corner fiducial marker detector for the live camera viewfinder HUD.
+ * Runs on a downscaled preview JPEG (~560px wide) to light up each corner target box
+ * Red -> Green with a snapped inner square just like UnT.
+ */
+export function detectLiveCornerBoxes(jpegBytes: Uint8Array): LiveCornerDetectionResult {
+  const img = decodeJpegToGray(jpegBytes);
+  const blobs = findBlackSquareMarkers(img);
+  const W = img.width;
+  const H = img.height;
+  const minSide = Math.min(W, H) * 0.015;
+  const candidates = blobs.filter(
+    (b) => Math.min(b.width, b.height) >= minSide && b.fillRatio >= 0.60
+  );
+
+  const zoneW = W * 0.28;
+  const zoneH = H * 0.28;
+
+  const findInZone = (xMin: number, xMax: number, yMin: number, yMax: number): LiveCornerState => {
+    let best: DarkBlob | null = null;
+    let bestScore = -1;
+    for (const b of candidates) {
+      if (b.cx < xMin || b.cx > xMax || b.cy < yMin || b.cy > yMax) continue;
+      // Prefer large, solid square markers
+      const score = b.area * b.fillRatio;
+      if (score > bestScore) {
+        bestScore = score;
+        best = b;
+      }
+    }
+    if (!best) return { locked: false };
+    return {
+      locked: true,
+      rx: Math.max(0.08, Math.min(0.92, (best.cx - xMin) / (xMax - xMin))),
+      ry: Math.max(0.08, Math.min(0.92, (best.cy - yMin) / (yMax - yMin))),
+    };
+  };
+
+  const tl = findInZone(0, zoneW, 0, zoneH);
+  const tr = findInZone(W - zoneW, W, 0, zoneH);
+  const bl = findInZone(0, zoneW, H - zoneH, H);
+  const br = findInZone(W - zoneW, W, H - zoneH, H);
+  const lockedCount =
+    (tl.locked ? 1 : 0) + (tr.locked ? 1 : 0) + (bl.locked ? 1 : 0) + (br.locked ? 1 : 0);
+
+  return {
+    tl,
+    tr,
+    bl,
+    br,
+    lockedCount,
+    allLocked: lockedCount === 4,
+  };
 }
 
 /**
@@ -803,8 +893,15 @@ function classifyBubbleGroup(
   // Median baseline of the row/column
   const sorted = [...scores].sort((a, b) => a - b);
   const median = sorted[Math.floor(sorted.length / 2)];
+  const gap = best - median;
 
-  if (best < absThreshold || best - median < gapThreshold) {
+  const isPrimaryFill = best >= absThreshold && gap >= gapThreshold;
+  const isHighContrastLightFill =
+    best >= absThreshold * 0.75 &&
+    gap >= gapThreshold * 1.45 &&
+    best >= Math.max(0.04, median) * 2.3;
+
+  if (!isPrimaryFill && !isHighContrastLightFill) {
     return { index: -1, isMultiple: false, bestScore: best };
   }
 
@@ -1028,7 +1125,7 @@ export function readSheetFromJpeg(
             r: pr / img.width,
           };
         }
-        const cls = classifyBubbleGroup(scores, 0.16, 0.055);
+        const cls = classifyBubbleGroup(scores, 0.145, 0.05);
         if (cls.isMultiple) {
           part1[qNum] = 'MULTI';
         } else if (cls.index >= 0) {
@@ -1074,12 +1171,12 @@ export function readSheetFromJpeg(
           r: pr / img.width,
         };
 
-        const thr = 0.18;
-        if (scoreT >= thr && scoreF >= thr && Math.abs(scoreT - scoreF) < 0.08) {
+        const thr = 0.145;
+        if (scoreT >= 0.16 && scoreF >= 0.16 && Math.abs(scoreT - scoreF) < 0.06) {
           ans[sub] = ''; // both marked -> invalid
-        } else if (scoreT >= thr && scoreT > scoreF + 0.04) {
+        } else if (scoreT >= thr && scoreT > scoreF + 0.035) {
           ans[sub] = 'T';
-        } else if (scoreF >= thr && scoreF > scoreT + 0.04) {
+        } else if (scoreF >= thr && scoreF > scoreT + 0.035) {
           ans[sub] = 'F';
         }
       }
@@ -1118,7 +1215,7 @@ export function readSheetFromJpeg(
           scores.push(sampleBubbleFillScore(img, pt.x, pt.y, pr));
         }
 
-        const cls = classifyBubbleGroup(scores, 0.18, 0.075);
+        const cls = classifyBubbleGroup(scores, 0.16, 0.065);
         if (cls.isMultiple) {
           hasMultipleInAnyCol = true;
           if (cls.index >= 0) {

@@ -29,7 +29,21 @@ import {
   saveAllPapers,
 } from '@/storage/storage';
 import { getTemplateById } from '@/omr/templates';
-import { gradeRawResult, readSheetFromJpeg } from '@/omr/omrEngine';
+import {
+  detectLiveCornerBoxes,
+  gradeRawResult,
+  LiveCornerDetectionResult,
+  readSheetFromJpeg,
+} from '@/omr/omrEngine';
+
+const EMPTY_CORNERS: LiveCornerDetectionResult = {
+  tl: { locked: false },
+  tr: { locked: false },
+  bl: { locked: false },
+  br: { locked: false },
+  lockedCount: 0,
+  allLocked: false,
+};
 import { speakScoreVietnamese } from '@/services/speechService';
 import { Exam, GradedPaper } from '@/types';
 import { AnnotatedSheetView } from '@/components/AnnotatedSheetView';
@@ -63,10 +77,16 @@ export default function ScanScreen() {
   const [hapticsEnabled, setHapticsEnabled] = useState(true);
   const [gradedResult, setGradedResult] = useState<GradedPaper | null>(null);
   const [sessionCount, setSessionCount] = useState(0);
+  const [cornerState, setCornerState] = useState<LiveCornerDetectionResult>(EMPTY_CORNERS);
 
   // Quick inline SBD editing inside giant score card
   const [editingSbd, setEditingSbd] = useState(false);
   const [sbdDraft, setSbdDraft] = useState('');
+
+  const closeResultModal = useCallback(() => {
+    setGradedResult(null);
+    setCornerState(EMPTY_CORNERS);
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
@@ -192,7 +212,7 @@ export default function ScanScreen() {
     }
   };
 
-  // Gentle auto-scan continuous loop (1600ms)
+  // Live 4-corner fiducial detection + auto-scan loop (900ms)
   useEffect(() => {
     if (
       !autoScan ||
@@ -202,6 +222,9 @@ export default function ScanScreen() {
       !exam ||
       exam.answerKeys.length === 0
     ) {
+      if (!autoScan) {
+        setCornerState(EMPTY_CORNERS);
+      }
       return;
     }
 
@@ -217,19 +240,31 @@ export default function ScanScreen() {
       autoTickBusyRef.current = true;
       try {
         const photo = await cameraRef.current.takePictureAsync({
-          quality: 0.65,
+          quality: 0.45,
           shutterSound: false,
           skipProcessing: true,
         });
-        if (photo?.uri && !processingRef.current) {
-          await processImageUri(photo.uri, 1200, true);
+        if (!photo?.uri || processingRef.current) return;
+
+        const preview = await ImageManipulator.manipulateAsync(
+          photo.uri,
+          [{ resize: { width: 560 } }],
+          { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        );
+        if (!preview.base64 || processingRef.current) return;
+
+        const corners = detectLiveCornerBoxes(base64ToUint8Array(preview.base64));
+        setCornerState(corners);
+
+        if (corners.allLocked && !processingRef.current) {
+          await processImageUri(photo.uri, 1400, true);
         }
       } catch {
         // Silent retry on next interval
       } finally {
         autoTickBusyRef.current = false;
       }
-    }, 1600);
+    }, 900);
 
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -442,19 +477,72 @@ export default function ScanScreen() {
           )}
         </SafeAreaView>
 
-        {/* Alignment Viewfinder Guide */}
+        {/* Alignment Viewfinder Guide with live 4-corner Red -> Green target boxes */}
         <View style={styles.guideContainer} pointerEvents="none">
-          <View style={[styles.guideFrame, autoScan && styles.guideFrameAuto]}>
-            <View style={[styles.corner, styles.cornerTL, autoScan && styles.cornerAuto]} />
-            <View style={[styles.corner, styles.cornerTR, autoScan && styles.cornerAuto]} />
-            <View style={[styles.corner, styles.cornerBL, autoScan && styles.cornerAuto]} />
-            <View style={[styles.corner, styles.cornerBR, autoScan && styles.cornerAuto]} />
+          <View
+            style={[
+              styles.guideFrame,
+              autoScan && styles.guideFrameAuto,
+              cornerState.allLocked && styles.guideFrameLocked,
+            ]}
+          >
+            {/* Top-center live mode & corner lock badge */}
+            <View
+              style={[
+                styles.liveModeBadge,
+                cornerState.allLocked && styles.liveModeBadgeLocked,
+                !autoScan && styles.liveModeBadgeManual,
+              ]}
+            >
+              <Text style={styles.liveModeBadgeText}>
+                {autoScan
+                  ? `Chế độ: Tự động • Khóa ${cornerState.lockedCount}/4 góc`
+                  : 'Chế độ: Chụp tay'}
+              </Text>
+            </View>
+
+            {/* 4 Corner Target Boxes (Red when unlocked, Green + snapped inner square when locked) */}
+            {(
+              [
+                { key: 'tl', pos: styles.cornerBoxTL, state: cornerState.tl },
+                { key: 'tr', pos: styles.cornerBoxTR, state: cornerState.tr },
+                { key: 'bl', pos: styles.cornerBoxBL, state: cornerState.bl },
+                { key: 'br', pos: styles.cornerBoxBR, state: cornerState.br },
+              ] as const
+            ).map(({ key, pos, state }) => {
+              const snapLeft = Math.round(((state.rx ?? 0.5) * 78) - 9);
+              const snapTop = Math.round(((state.ry ?? 0.5) * 78) - 9);
+              const clampedLeft = Math.max(2, Math.min(56, snapLeft));
+              const clampedTop = Math.max(2, Math.min(56, snapTop));
+              return (
+                <View
+                  key={key}
+                  style={[
+                    styles.cornerBox,
+                    pos,
+                    state.locked ? styles.cornerBoxLocked : styles.cornerBoxUnlocked,
+                  ]}
+                >
+                  {state.locked && (
+                    <View
+                      style={[
+                        styles.cornerSnapSquare,
+                        { left: clampedLeft, top: clampedTop },
+                      ]}
+                    />
+                  )}
+                </View>
+              );
+            })}
+
             <View style={styles.guideBadge}>
               <Text style={styles.guideBadgeText}>
                 {processing
                   ? 'Đang chấm bài...'
+                  : cornerState.allLocked
+                  ? 'Đã khóa 4/4 góc — Đang tự động chấm!'
                   : autoScan
-                  ? 'Đang tìm mốc phiếu... Giữ thẳng & đủ sáng'
+                  ? 'Canh 4 ô vuông đen vào 4 khung góc'
                   : 'Đưa toàn bộ phiếu vào khung • Rõ các ô vuông đen'}
               </Text>
             </View>
@@ -503,7 +591,7 @@ export default function ScanScreen() {
         visible={Boolean(gradedResult)}
         animationType="fade"
         transparent
-        onRequestClose={() => setGradedResult(null)}
+        onRequestClose={closeResultModal}
       >
         <View style={styles.modalBackdrop}>
           <Surface style={styles.resultSheet} elevation={5}>
@@ -679,7 +767,7 @@ export default function ScanScreen() {
                       </Button>
                       <Button
                         mode="contained"
-                        onPress={() => setGradedResult(null)}
+                        onPress={closeResultModal}
                         style={styles.nextBtn}
                         contentStyle={styles.modalBtnContent}
                         labelStyle={styles.modalBtnLabel}
@@ -818,51 +906,67 @@ const styles = StyleSheet.create({
     height: '100%',
     borderWidth: 1.5,
     borderColor: 'rgba(255,255,255,0.45)',
-    borderRadius: 14,
-    justifyContent: 'flex-end',
+    borderRadius: 12,
+    justifyContent: 'space-between',
     alignItems: 'center',
+    paddingTop: 14,
     paddingBottom: 14,
   },
   guideFrameAuto: {
-    borderColor: 'rgba(16, 185, 129, 0.65)',
+    borderColor: 'rgba(239, 68, 68, 0.55)',
   },
-  corner: {
+  guideFrameLocked: {
+    borderColor: 'rgba(34, 197, 94, 0.9)',
+    borderWidth: 2,
+  },
+  liveModeBadge: {
+    backgroundColor: 'rgba(15, 23, 42, 0.78)',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: RADIUS.full,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.2)',
+  },
+  liveModeBadgeLocked: {
+    backgroundColor: '#16A34A',
+    borderColor: '#4ADE80',
+  },
+  liveModeBadgeManual: {
+    backgroundColor: 'rgba(37, 99, 235, 0.85)',
+    borderColor: '#93C5FD',
+  },
+  liveModeBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  cornerBox: {
     position: 'absolute',
-    width: 28,
-    height: 28,
-    borderColor: '#38BDF8',
-    borderWidth: 4,
+    width: 78,
+    height: 78,
+    borderWidth: 3,
+    borderRadius: 6,
   },
-  cornerAuto: {
-    borderColor: '#10B981',
+  cornerBoxUnlocked: {
+    borderColor: '#EF4444',
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
   },
-  cornerTL: {
-    top: -2,
-    left: -2,
-    borderRightWidth: 0,
-    borderBottomWidth: 0,
-    borderTopLeftRadius: 14,
+  cornerBoxLocked: {
+    borderColor: '#22C55E',
+    backgroundColor: 'rgba(34, 197, 94, 0.18)',
   },
-  cornerTR: {
-    top: -2,
-    right: -2,
-    borderLeftWidth: 0,
-    borderBottomWidth: 0,
-    borderTopRightRadius: 14,
-  },
-  cornerBL: {
-    bottom: -2,
-    left: -2,
-    borderRightWidth: 0,
-    borderTopWidth: 0,
-    borderBottomLeftRadius: 14,
-  },
-  cornerBR: {
-    bottom: -2,
-    right: -2,
-    borderLeftWidth: 0,
-    borderTopWidth: 0,
-    borderBottomRightRadius: 14,
+  cornerBoxTL: { top: -2, left: -2 },
+  cornerBoxTR: { top: -2, right: -2 },
+  cornerBoxBL: { bottom: -2, left: -2 },
+  cornerBoxBR: { bottom: -2, right: -2 },
+  cornerSnapSquare: {
+    position: 'absolute',
+    width: 18,
+    height: 18,
+    borderWidth: 2.5,
+    borderColor: '#4ADE80',
+    backgroundColor: 'rgba(34, 197, 94, 0.25)',
+    borderRadius: 2,
   },
   guideBadge: {
     backgroundColor: 'rgba(15, 23, 42, 0.72)',
