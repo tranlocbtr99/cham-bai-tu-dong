@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -11,10 +12,18 @@ import {
 } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { Button, SegmentedButtons, Surface } from 'react-native-paper';
+import { Button, SegmentedButtons, Surface, TextInput } from 'react-native-paper';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
-import { deleteGradedPaper, loadExams, loadPapersByExam } from '@/storage/storage';
+import {
+  deleteGradedPaper,
+  loadAllPapers,
+  loadExams,
+  loadPapersByExam,
+  parseRosterText,
+  saveAllPapers,
+  upsertExam,
+} from '@/storage/storage';
 import { Exam, GradedPaper } from '@/types';
 import { getTemplateById } from '@/omr/templates';
 import { exportExamResultsCsv } from '@/services/exportService';
@@ -35,6 +44,8 @@ export default function ExamDetailScreen() {
   const [papers, setPapers] = useState<GradedPaper[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'papers' | 'stats'>('papers');
+  const [rosterOpen, setRosterOpen] = useState(false);
+  const [rosterDraft, setRosterDraft] = useState('');
 
   const refresh = useCallback(async () => {
     if (!id) {
@@ -89,6 +100,44 @@ export default function ExamDetailScreen() {
     } catch (err) {
       Alert.alert('Lỗi xuất file', err instanceof Error ? err.message : 'Không thể xuất CSV.');
     }
+  };
+
+  const handleOpenRoster = () => {
+    const lines = (exam.roster || [])
+      .map((r) => (r.className ? `${r.sbd}, ${r.fullName}, ${r.className}` : `${r.sbd}, ${r.fullName}`))
+      .join('\n');
+    setRosterDraft(lines);
+    setRosterOpen(true);
+  };
+
+  const handleSaveRoster = async () => {
+    const parsed = parseRosterText(rosterDraft);
+    const updatedExam: Exam = { ...exam, roster: parsed };
+    await upsertExam(updatedExam);
+    setExam(updatedExam);
+
+    if (parsed.length > 0) {
+      const map = new Map(parsed.map((r) => [r.sbd, r.fullName]));
+      const allPapers = await loadAllPapers();
+      let changed = 0;
+      const nextAll = allPapers.map((p) => {
+        if (p.examId === exam.id && p.studentSbd && map.has(p.studentSbd.trim())) {
+          changed++;
+          return { ...p, studentName: map.get(p.studentSbd.trim())! };
+        }
+        return p;
+      });
+      if (changed > 0) {
+        await saveAllPapers(nextAll);
+        setPapers(nextAll.filter((p) => p.examId === exam.id));
+      }
+    }
+
+    setRosterOpen(false);
+    Alert.alert(
+      'Đã lưu danh sách lớp',
+      `Đã nhập ${parsed.length} học sinh. Khi quét ra SBD, tên học sinh sẽ tự hiện ngay trên màn hình chấm điểm!`
+    );
   };
 
   const handleDeletePaper = (paper: GradedPaper) => {
@@ -184,7 +233,47 @@ export default function ExamDetailScreen() {
             Excel
           </Button>
         </View>
+        <TouchableOpacity style={styles.rosterBar} onPress={handleOpenRoster} activeOpacity={0.75}>
+          <Ionicons name="people-outline" size={16} color={COLORS.primary} />
+          <Text style={styles.rosterBarText}>
+            Danh sách HS (SBD → Tên): {exam.roster?.length || 0} học sinh — Chạm để nhập từ Excel
+          </Text>
+          <Ionicons name="chevron-forward" size={16} color={COLORS.textMuted} />
+        </TouchableOpacity>
       </Surface>
+
+      <Modal
+        visible={rosterOpen}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setRosterOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Surface style={styles.rosterModal} elevation={4}>
+            <Text style={styles.rosterTitle}>Danh sách học sinh (SBD → Họ tên)</Text>
+            <Text style={styles.rosterHint}>
+              Dán từ Excel hoặc nhập mỗi dòng 1 học sinh theo dạng: SBD, Họ và tên
+            </Text>
+            <TextInput
+              mode="outlined"
+              multiline
+              numberOfLines={8}
+              value={rosterDraft}
+              onChangeText={setRosterDraft}
+              placeholder={'111203, Ng. Phan Hồng Thắm, 11A1\n114200, Nguyễn Thanh Thảo, 11A1'}
+              style={styles.rosterInput}
+            />
+            <View style={styles.rosterActions}>
+              <Button mode="outlined" onPress={() => setRosterOpen(false)} style={{ flex: 1 }}>
+                Đóng
+              </Button>
+              <Button mode="contained" onPress={handleSaveRoster} style={{ flex: 1.4 }}>
+                Lưu danh sách
+              </Button>
+            </View>
+          </Surface>
+        </View>
+      </Modal>
 
       <View style={styles.segmentedWrap}>
         <SegmentedButtons
@@ -318,6 +407,33 @@ const styles = StyleSheet.create({
   actionBtnContent: { height: 42 },
   actionBtnLabel: { fontSize: 13, fontWeight: '700', marginHorizontal: 4 },
   exportBtnDisabled: { borderColor: COLORS.borderLight },
+  rosterBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 10,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
+    borderRadius: RADIUS.md,
+    backgroundColor: COLORS.primarySoft,
+  },
+  rosterBarText: { flex: 1, fontSize: 12, fontWeight: '700', color: COLORS.primaryDark },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.65)',
+    justifyContent: 'center',
+    padding: SPACING.lg,
+  },
+  rosterModal: {
+    backgroundColor: COLORS.surface,
+    borderRadius: RADIUS.xl,
+    padding: SPACING.xl,
+    gap: 10,
+  },
+  rosterTitle: { fontSize: 17, fontWeight: '800', color: COLORS.text },
+  rosterHint: { fontSize: 12, color: COLORS.textSecondary, lineHeight: 17 },
+  rosterInput: { backgroundColor: COLORS.surface, minHeight: 180, textAlignVertical: 'top' },
+  rosterActions: { flexDirection: 'row', gap: 10, marginTop: 6 },
   segmentedWrap: {
     paddingHorizontal: SPACING.lg,
     paddingTop: SPACING.md,

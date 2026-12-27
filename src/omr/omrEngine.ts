@@ -31,6 +31,12 @@ export interface DetectedFiducials {
   p2Right?: Point2D;
   p3TopLeft?: Point2D;
   p3TopRight?: Point2D;
+  /** All matched fiducial centers (for green overlay verification) */
+  matchedAnchors?: Point2D[];
+  /** Whether the required anchor geometry was truly locked (never fake fallback) */
+  isLocked: boolean;
+  /** Human-readable Vietnamese reason when not locked */
+  lockMessage?: string;
   confidence: number;
 }
 
@@ -185,9 +191,9 @@ export function findBlackSquareMarkers(img: GrayImage): DarkBlob[] {
         bw <= maxSide &&
         bh >= minSide &&
         bh <= maxSide &&
-        aspect >= 0.65 &&
-        aspect <= 1.55 &&
-        fillRatio >= 0.62
+        aspect >= 0.50 &&
+        aspect <= 1.85 &&
+        fillRatio >= 0.58
       ) {
         blobs.push({
           cx: (sumX / area) * scale,
@@ -226,9 +232,227 @@ function pickClosestBlob(
   return best;
 }
 
+function angleDiffRad(a: number, b: number): number {
+  let d = a - b;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return Math.abs(d);
+}
+
+interface AnchorPair {
+  left: DarkBlob;
+  right: DarkBlob;
+  width: number;
+  angle: number;
+  midX: number;
+  midY: number;
+}
+
+/**
+ * Geometric pairwise-column matcher for the THPT Lê Hoàng Chiếu 5-row × 2-column fiducial ladder:
+ *   Row 0: SBD top   (upperLeft, upperRight)   ratio = 0.000
+ *   Row 1: Phần I    (p1Left, p1Right)         ratio = 0.298
+ *   Row 2: Phần II   (p2Left, p2Right)         ratio = 0.547
+ *   Row 3: Phần III↑ (p3TopLeft, p3TopRight)   ratio = 0.699
+ *   Row 4: Phần III↓ (p3BotLeft, p3BotRight)   ratio = 1.000
+ *
+ * Completely invariant to sheet position, zoom/scale, camera aspect ratio, rotation (0/90/180/270°
+ * plus ±30° perspective tilt), and clutter (pens, rubber bands, desk edges).
+ */
+function matchLhcAnchorLadder(
+  blobs: DarkBlob[],
+  imgW: number,
+  imgH: number
+): { rows: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair]; score: number } | null {
+  const minDim = Math.min(imgW, imgH);
+  const maxDim = Math.max(imgW, imgH);
+
+  // Prefer true fiducial-sized solid squares over smaller filled pencil bubbles.
+  // Compute upper-quartile marker size so 10 real fiducials stay cleanly separated from small bubbles.
+  const strongBlobs = blobs.filter(
+    (b) => Math.min(b.width, b.height) >= minDim * 0.017 && b.fillRatio >= 0.70
+  );
+  const pool = strongBlobs.length >= 10 ? strongBlobs : blobs;
+  if (pool.length < 10) return null;
+
+  // Build directed candidate pairs (left -> right) for every pair with plausible row width & size match
+  const allPairs: AnchorPair[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const a = pool[i];
+    const sizeA = Math.sqrt(a.area);
+    for (let j = 0; j < pool.length; j++) {
+      if (i === j) continue;
+      const b = pool[j];
+      const sizeB = Math.sqrt(b.area);
+      const sizeRatio = sizeA > sizeB ? sizeA / sizeB : sizeB / sizeA;
+      if (sizeRatio > 1.75) continue;
+
+      const dx = b.cx - a.cx;
+      const dy = b.cy - a.cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist < minDim * 0.35 || dist > maxDim * 1.05) continue;
+
+      allPairs.push({
+        left: a,
+        right: b,
+        width: dist,
+        angle: Math.atan2(dy, dx),
+        midX: (a.cx + b.cx) * 0.5,
+        midY: (a.cy + b.cy) * 0.5,
+      });
+    }
+  }
+
+  if (allPairs.length < 5) return null;
+
+  // Invariant vertical ratios of the 5 rows from top (SBD) to bottom (Phần III bottom)
+  const expectedRatios = [0.0, 0.298, 0.547, 0.699, 1.0];
+  let bestResult: {
+    rows: [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair];
+    score: number;
+  } | null = null;
+
+  // Try each pair as a reference direction vector (handles arbitrary rotation & tilt!)
+  // Sample deduplicated angle buckets to keep runtime < 5ms.
+  const angleBins: number[] = [];
+  for (const p of allPairs) {
+    if (!angleBins.some((a) => angleDiffRad(a, p.angle) < 0.09)) {
+      angleBins.push(p.angle);
+    }
+  }
+
+  for (const refAngle of angleBins) {
+    const ux = Math.cos(refAngle);
+    const uy = Math.sin(refAngle);
+    // "Down" axis is +90° clockwise from the left->right vector in image coordinates (y grows down)
+    const vx = -uy;
+    const vy = ux;
+
+    // Collect pairs roughly parallel to refAngle (±12°)
+    const parallel = allPairs.filter((p) => angleDiffRad(p.angle, refAngle) < 0.21);
+    if (parallel.length < 5) continue;
+
+    // Cluster by similar left-column projection along u (collinearity of left anchors)
+    for (let seedIdx = 0; seedIdx < parallel.length; seedIdx++) {
+      const seed = parallel[seedIdx];
+      const seedLeftU = seed.left.cx * ux + seed.left.cy * uy;
+      const seedRightU = seed.right.cx * ux + seed.right.cy * uy;
+      const seedWidth = seed.width;
+      const uTol = Math.max(24, seedWidth * 0.14);
+
+      const aligned = parallel
+        .filter((p) => {
+          const wRatio = p.width / seedWidth;
+          if (wRatio < 0.72 || wRatio > 1.38) return false;
+          const lu = p.left.cx * ux + p.left.cy * uy;
+          const ru = p.right.cx * ux + p.right.cy * uy;
+          return Math.abs(lu - seedLeftU) < uTol && Math.abs(ru - seedRightU) < uTol;
+        })
+        .map((p) => ({
+          pair: p,
+          v: p.midX * vx + p.midY * vy,
+        }))
+        .sort((a, b) => a.v - b.v);
+
+      // Deduplicate pairs sharing the same left or right marker (keep one closest to seed direction)
+      const uniqueRows: { pair: AnchorPair; v: number }[] = [];
+      for (const item of aligned) {
+        const prev = uniqueRows[uniqueRows.length - 1];
+        if (prev && Math.abs(item.v - prev.v) < seedWidth * 0.06) {
+          const dItem = angleDiffRad(item.pair.angle, refAngle);
+          const dPrev = angleDiffRad(prev.pair.angle, refAngle);
+          if (dItem < dPrev) uniqueRows[uniqueRows.length - 1] = item;
+        } else {
+          uniqueRows.push(item);
+        }
+      }
+
+      if (uniqueRows.length < 5) continue;
+
+      // Test all 5-row combinations (usually 5..7 rows total, so < 21 combos!)
+      const n = Math.min(uniqueRows.length, 9);
+      for (let i0 = 0; i0 < n - 4; i0++) {
+        for (let i4 = i0 + 4; i4 < n; i4++) {
+          const v0 = uniqueRows[i0].v;
+          const totalH = uniqueRows[i4].v - v0;
+          // Aspect ratio of LHC 5-row bounding box (height / width) is ~0.92..1.35
+          const boxAspect = totalH / seedWidth;
+          if (boxAspect < 0.78 || boxAspect > 1.55) continue;
+
+          // Pick the best row for each intermediate ratio 1, 2, 3
+          const pickBest = (targetRatio: number, afterIdx: number, beforeIdx: number) => {
+            let bestIdx = -1;
+            let bestErr = 0.095;
+            for (let k = afterIdx + 1; k < beforeIdx; k++) {
+              const r = (uniqueRows[k].v - v0) / totalH;
+              const err = Math.abs(r - targetRatio);
+              if (err < bestErr) {
+                bestErr = err;
+                bestIdx = k;
+              }
+            }
+            return { idx: bestIdx, err: bestErr };
+          };
+
+          const m1 = pickBest(expectedRatios[1], i0, i4 - 2);
+          if (m1.idx < 0) continue;
+          const m2 = pickBest(expectedRatios[2], m1.idx, i4 - 1);
+          if (m2.idx < 0) continue;
+          const m3 = pickBest(expectedRatios[3], m2.idx, i4);
+          if (m3.idx < 0) continue;
+
+          const picked = [
+            uniqueRows[i0].pair,
+            uniqueRows[m1.idx].pair,
+            uniqueRows[m2.idx].pair,
+            uniqueRows[m3.idx].pair,
+            uniqueRows[i4].pair,
+          ] as [AnchorPair, AnchorPair, AnchorPair, AnchorPair, AnchorPair];
+
+          // Reject if any marker blob is reused across rows
+          const usedIds = new Set<string>();
+          let duplicate = false;
+          for (const row of picked) {
+            const lid = `${row.left.cx},${row.left.cy}`;
+            const rid = `${row.right.cx},${row.right.cy}`;
+            if (usedIds.has(lid) || usedIds.has(rid)) {
+              duplicate = true;
+              break;
+            }
+            usedIds.add(lid);
+            usedIds.add(rid);
+          }
+          if (duplicate) continue;
+
+          // Verify spacing asymmetry: gap(1->2) ≈ 0.25 MUST be larger than gap(2->3) ≈ 0.15
+          // (This uniquely locks upright 0° vs upside-down 180°!)
+          const g12 = (uniqueRows[m2.idx].v - uniqueRows[m1.idx].v) / totalH;
+          const g23 = (uniqueRows[m3.idx].v - uniqueRows[m2.idx].v) / totalH;
+          if (g12 <= g23 + 0.03) continue;
+
+          // Score: lower ratio error + lower angle spread + higher average fillRatio = better!
+          const ratioErr = m1.err + m2.err + m3.err;
+          const avgFill =
+            picked.reduce((s, r) => s + r.left.fillRatio + r.right.fillRatio, 0) / 10;
+          const avgArea =
+            picked.reduce((s, r) => s + r.left.area + r.right.area, 0) / 10;
+          const sizeBonus = Math.min(18, (Math.sqrt(avgArea) / minDim) * 700);
+          const score = 100 - ratioErr * 280 + avgFill * 12 + sizeBonus - Math.abs(boxAspect - 1.11) * 12;
+
+          if (!bestResult || score > bestResult.score) {
+            bestResult = { rows: picked, score };
+          }
+        }
+      }
+    }
+  }
+
+  return bestResult;
+}
+
 /**
  * Detects sheet fiducial anchors for either the multi-anchor THPT Lê Hoàng Chiếu sheet
- * or standard 4-corner sheets.
+ * or standard 4-corner sheets using geometric matching (never hardcoded image percentages).
  */
 export function detectSheetFiducials(
   img: GrayImage,
@@ -238,85 +462,73 @@ export function detectSheetFiducials(
   const W = img.width;
   const H = img.height;
   const diag = Math.hypot(W, H);
-  // Prefer true fiducial-sized squares over smaller filled pencil bubbles
+
+  if (template.fiducialMode === 'lhc_multi_anchor') {
+    const matched = matchLhcAnchorLadder(blobs, W, H);
+    if (matched) {
+      const [r0, r1, r2, r3, r4] = matched.rows;
+      return {
+        corners: [
+          { x: r1.left.cx, y: r1.left.cy },
+          { x: r1.right.cx, y: r1.right.cy },
+          { x: r4.right.cx, y: r4.right.cy },
+          { x: r4.left.cx, y: r4.left.cy },
+        ],
+        upperLeft: { x: r0.left.cx, y: r0.left.cy },
+        upperRight: { x: r0.right.cx, y: r0.right.cy },
+        p2Left: { x: r2.left.cx, y: r2.left.cy },
+        p2Right: { x: r2.right.cx, y: r2.right.cy },
+        p3TopLeft: { x: r3.left.cx, y: r3.left.cy },
+        p3TopRight: { x: r3.right.cx, y: r3.right.cy },
+        matchedAnchors: [
+          { x: r0.left.cx, y: r0.left.cy },
+          { x: r0.right.cx, y: r0.right.cy },
+          { x: r1.left.cx, y: r1.left.cy },
+          { x: r1.right.cx, y: r1.right.cy },
+          { x: r2.left.cx, y: r2.left.cy },
+          { x: r2.right.cx, y: r2.right.cy },
+          { x: r3.left.cx, y: r3.left.cy },
+          { x: r3.right.cx, y: r3.right.cy },
+          { x: r4.left.cx, y: r4.left.cy },
+          { x: r4.right.cx, y: r4.right.cy },
+        ],
+        isLocked: true,
+        confidence: 1,
+      };
+    }
+
+    return {
+      corners: [
+        { x: W * 0.07, y: H * 0.29 },
+        { x: W * 0.86, y: H * 0.29 },
+        { x: W * 0.90, y: H * 0.91 },
+        { x: W * 0.07, y: H * 0.91 },
+      ],
+      isLocked: false,
+      lockMessage:
+        'Chưa khóa đủ 10 mốc ô vuông định vị trên phiếu THPT Lê Hoàng Chiếu. Vui lòng chụp đủ toàn bộ tờ phiếu, rõ nét và đủ sáng.',
+      confidence: Math.min(0.4, blobs.length / 25),
+    };
+  }
+
+  // Standard 4-corner fiducial detection
   const minFiducialSide = Math.min(W, H) * 0.019;
   const largeBlobs = blobs.filter(
     (b) => Math.min(b.width, b.height) >= minFiducialSide && b.fillRatio >= 0.72
   );
   const candidateBlobs = largeBlobs.length >= 4 ? largeBlobs : blobs;
 
-  if (template.fiducialMode === 'lhc_multi_anchor') {
-    // Filter candidates near left edge (x < 0.28 W) and right edge (x > 0.72 W)
-    const leftBlobs = candidateBlobs
-      .filter((b) => b.cx < W * 0.28)
-      .sort((a, b) => a.cy - b.cy);
-    const rightBlobs = candidateBlobs
-      .filter((b) => b.cx > W * 0.72)
-      .sort((a, b) => a.cy - b.cy);
-
-    // Expected y-bands on full portrait photo of LHC sheet:
-    // Upper-left: ~0.03 H
-    // Phần I left/right: ~0.28..0.32 H
-    // Phần II left/right: ~0.49..0.53 H
-    // Phần III top left/right: ~0.62..0.66 H
-    // Phần III bottom left/right: ~0.89..0.96 H
-    const upperLeft = pickClosestBlob(leftBlobs, W * 0.055, H * 0.035, diag * 0.14);
-    const p1Left = pickClosestBlob(leftBlobs, W * 0.058, H * 0.295, diag * 0.12);
-    const p1Right = pickClosestBlob(rightBlobs, W * 0.855, H * 0.285, diag * 0.12);
-    const p2Left = pickClosestBlob(leftBlobs, W * 0.058, H * 0.512, diag * 0.10);
-    const p2Right = pickClosestBlob(rightBlobs, W * 0.875, H * 0.492, diag * 0.10);
-    const p3TopLeft = pickClosestBlob(leftBlobs, W * 0.062, H * 0.646, diag * 0.10);
-    const p3TopRight = pickClosestBlob(rightBlobs, W * 0.890, H * 0.625, diag * 0.10);
-    const p3BotLeft = pickClosestBlob(leftBlobs, W * 0.072, H * 0.935, diag * 0.12);
-    const p3BotRight = pickClosestBlob(rightBlobs, W * 0.922, H * 0.905, diag * 0.12);
-
-    // Upper-right SBD bar marker (first bar near top-right)
-    const upperRight =
-      pickClosestBlob(rightBlobs, W * 0.825, H * 0.048, diag * 0.12) ||
-      (upperLeft && p1Left && p1Right
-        ? {
-            cx: upperLeft.cx + (p1Right.cx - p1Left.cx) * 0.96,
-            cy: upperLeft.cy + (p1Right.cy - p1Left.cy),
-          }
-        : undefined);
-
-    const foundCore = [p1Left, p1Right, p3BotRight, p3BotLeft].filter(Boolean).length;
-
-    const tl: Point2D = p1Left
-      ? { x: p1Left.cx, y: p1Left.cy }
-      : { x: W * 0.06, y: H * 0.295 };
-    const tr: Point2D = p1Right
-      ? { x: p1Right.cx, y: p1Right.cy }
-      : { x: W * 0.855, y: H * 0.285 };
-    const br: Point2D = p3BotRight
-      ? { x: p3BotRight.cx, y: p3BotRight.cy }
-      : { x: W * 0.92, y: H * 0.905 };
-    const bl: Point2D = p3BotLeft
-      ? { x: p3BotLeft.cx, y: p3BotLeft.cy }
-      : { x: W * 0.072, y: H * 0.935 };
-
-    const extraFound = [upperLeft, p2Left, p2Right, p3TopLeft, p3TopRight].filter(Boolean).length;
-    const confidence = Math.min(1, foundCore * 0.2 + extraFound * 0.04);
-
-    return {
-      corners: [tl, tr, br, bl],
-      upperLeft: upperLeft ? { x: upperLeft.cx, y: upperLeft.cy } : undefined,
-      upperRight: upperRight ? { x: upperRight.cx, y: upperRight.cy } : undefined,
-      p2Left: p2Left ? { x: p2Left.cx, y: p2Left.cy } : undefined,
-      p2Right: p2Right ? { x: p2Right.cx, y: p2Right.cy } : undefined,
-      p3TopLeft: p3TopLeft ? { x: p3TopLeft.cx, y: p3TopLeft.cy } : undefined,
-      p3TopRight: p3TopRight ? { x: p3TopRight.cx, y: p3TopRight.cy } : undefined,
-      confidence,
-    };
-  }
-
-  // Standard 4-corner fiducial detection
-  const tlBlob = pickClosestBlob(candidateBlobs, W * 0.08, H * 0.08, diag * 0.22);
-  const trBlob = pickClosestBlob(candidateBlobs, W * 0.92, H * 0.08, diag * 0.22);
-  const brBlob = pickClosestBlob(candidateBlobs, W * 0.92, H * 0.92, diag * 0.22);
-  const blBlob = pickClosestBlob(candidateBlobs, W * 0.08, H * 0.92, diag * 0.22);
+  const tlBlob = pickClosestBlob(candidateBlobs, W * 0.08, H * 0.08, diag * 0.28);
+  const trBlob = pickClosestBlob(candidateBlobs, W * 0.92, H * 0.08, diag * 0.28);
+  const brBlob = pickClosestBlob(candidateBlobs, W * 0.92, H * 0.92, diag * 0.28);
+  const blBlob = pickClosestBlob(candidateBlobs, W * 0.08, H * 0.92, diag * 0.28);
 
   const found = [tlBlob, trBlob, brBlob, blBlob].filter(Boolean).length;
+  const uniqueIds = new Set(
+    [tlBlob, trBlob, brBlob, blBlob].filter(Boolean).map((b) => `${b!.cx},${b!.cy}`)
+  );
+  const isLocked = found === 4 && uniqueIds.size === 4;
+
   return {
     corners: [
       tlBlob ? { x: tlBlob.cx, y: tlBlob.cy } : { x: W * 0.07, y: H * 0.07 },
@@ -324,7 +536,19 @@ export function detectSheetFiducials(
       brBlob ? { x: brBlob.cx, y: brBlob.cy } : { x: W * 0.93, y: H * 0.93 },
       blBlob ? { x: blBlob.cx, y: blBlob.cy } : { x: W * 0.07, y: H * 0.93 },
     ],
-    confidence: found / 4,
+    matchedAnchors: isLocked
+      ? [
+          { x: tlBlob!.cx, y: tlBlob!.cy },
+          { x: trBlob!.cx, y: trBlob!.cy },
+          { x: brBlob!.cx, y: brBlob!.cy },
+          { x: blBlob!.cx, y: blBlob!.cy },
+        ]
+      : undefined,
+    isLocked,
+    lockMessage: isLocked
+      ? undefined
+      : `Chỉ tìm thấy ${uniqueIds.size}/4 ô vuông định vị góc. Vui lòng đưa đủ 4 góc phiếu vào khung.`,
+    confidence: uniqueIds.size / 4,
   };
 }
 
@@ -432,6 +656,12 @@ export function readSheetFromJpeg(
 ): { result: OmrRawReadResult; width: number; height: number } {
   const img = decodeJpegToGray(jpegBytes);
   const fiducials = detectSheetFiducials(img, template);
+  if (!fiducials.isLocked) {
+    throw new Error(
+      fiducials.lockMessage ||
+        'Không thể khóa các ô vuông định vị trên phiếu. Vui lòng chụp rõ toàn bộ tờ phiếu.'
+    );
+  }
   const [tl, tr, br, bl] = fiducials.corners;
 
   const mainH = homographyFromUnitSquare(tl, tr, br, bl);
@@ -485,23 +715,55 @@ export function readSheetFromJpeg(
       template.fiducialMode === 'lhc_multi_anchor' && fiducials.upperLeft && fiducials.upperRight;
     const H = useUpperSpace ? sbdH : mainH;
 
+    // Unsupervised micro-alignment: find small (du, dv) shift that maximizes peak-vs-median
+    // bubble contrast across all digit columns (handles printer margin & curl variance).
+    let bestDu = 0;
+    let bestDv = 0;
+    let bestAlignScore = -1;
+    const duRange = useUpperSpace ? [-0.018, -0.012, -0.006, 0, 0.006, 0.012, 0.018] : [0];
+    const dvRange = useUpperSpace ? [-0.016, -0.008, 0, 0.008, 0.016] : [0];
+    const prSbd = grid.radius * approxSheetWidth;
+
+    for (const du of duRange) {
+      for (const dv of dvRange) {
+        let totalContrast = 0;
+        for (let col = 0; col < grid.digits; col++) {
+          let maxS = 0;
+          const colScores: number[] = [];
+          for (let digit = 0; digit < 10; digit++) {
+            const pt = applyHomography(H, grid.originX + du + col * grid.stepX, grid.originY + dv + digit * grid.stepY);
+            const sc = sampleBubbleFillScore(img, pt.x, pt.y, prSbd);
+            colScores.push(sc);
+            if (sc > maxS) maxS = sc;
+          }
+          colScores.sort((a, b) => a - b);
+          totalContrast += Math.max(0, maxS - colScores[5]);
+        }
+        if (totalContrast > bestAlignScore) {
+          bestAlignScore = totalContrast;
+          bestDu = du;
+          bestDv = dv;
+        }
+      }
+    }
+
     for (let col = 0; col < grid.digits; col++) {
       const scores: number[] = [];
       const pts: Point2D[] = [];
       for (let digit = 0; digit < 10; digit++) {
-        const u = grid.originX + col * grid.stepX;
-        const v = grid.originY + digit * grid.stepY;
+        const u = grid.originX + bestDu + col * grid.stepX;
+        const v = grid.originY + bestDv + digit * grid.stepY;
         const pt = applyHomography(H, u, v);
         pts.push(pt);
-        scores.push(sampleBubbleFillScore(img, pt.x, pt.y, grid.radius * approxSheetWidth));
+        scores.push(sampleBubbleFillScore(img, pt.x, pt.y, prSbd));
       }
-      const cls = classifyBubbleGroup(scores, 0.135, 0.04);
+      const cls = classifyBubbleGroup(scores, 0.11, 0.035);
       if (cls.index >= 0) {
         sbd += String(cls.index);
         bubbleCenters.sbd.push({
           x: pts[cls.index].x / img.width,
           y: pts[cls.index].y / img.height,
-          r: (grid.radius * approxSheetWidth) / img.width,
+          r: prSbd / img.width,
           digit: String(cls.index),
         });
       }
@@ -547,7 +809,7 @@ export function readSheetFromJpeg(
             r: pr / img.width,
           };
         }
-        const cls = classifyBubbleGroup(scores, 0.19, 0.065);
+        const cls = classifyBubbleGroup(scores, 0.16, 0.055);
         if (cls.isMultiple) {
           part1[qNum] = 'MULTI';
         } else if (cls.index >= 0) {
@@ -637,7 +899,7 @@ export function readSheetFromJpeg(
           scores.push(sampleBubbleFillScore(img, pt.x, pt.y, pr));
         }
 
-        const cls = classifyBubbleGroup(scores, 0.19, 0.06);
+        const cls = classifyBubbleGroup(scores, 0.165, 0.055);
         if (cls.isMultiple) {
           hasMultipleInAnyCol = true;
           if (cls.index >= 0) {

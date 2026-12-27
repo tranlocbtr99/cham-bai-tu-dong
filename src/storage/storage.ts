@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Exam, GradedPaper } from '@/types';
+import { Exam, GradedPaper, StudentRosterEntry } from '@/types';
 
 const EXAMS_KEY = '@cham_bai_tu_dong/exams_v1';
 const PAPERS_KEY = '@cham_bai_tu_dong/papers_v1';
@@ -119,6 +119,45 @@ export async function deleteGradedPaper(paperId: string): Promise<void> {
   await saveAllPapers(all.filter((p) => p.id !== paperId));
 }
 
+/**
+ * Finds student full name by SBD inside an exam's imported roster.
+ */
+export function lookupStudentBySbd(
+  exam: Exam | null | undefined,
+  sbd: string
+): StudentRosterEntry | undefined {
+  const clean = sbd.trim();
+  if (!clean || !exam?.roster?.length) return undefined;
+  return exam.roster.find((r) => r.sbd.trim() === clean);
+}
+
+/**
+ * Parses pasted roster lines from Excel/CSV ("SBD, Họ và tên[, Lớp]" or tab/semicolon separated).
+ */
+export function parseRosterText(raw: string): StudentRosterEntry[] {
+  const entries: StudentRosterEntry[] = [];
+  const seen = new Set<string>();
+  const lines = raw.split(/\r?\n/);
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/[\t,;]+/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length < 2) continue;
+    const sbd = parts[0].replace(/\s+/g, '');
+    // Skip header row like "SBD, Họ tên"
+    if (!/\d/.test(sbd)) continue;
+    if (seen.has(sbd)) continue;
+    seen.add(sbd);
+    entries.push({
+      sbd,
+      fullName: parts[1],
+      className: parts[2] || undefined,
+    });
+  }
+  return entries;
+}
+
 export async function loadSettings(): Promise<AppSettings> {
   try {
     const raw = await AsyncStorage.getItem(SETTINGS_KEY);
@@ -187,7 +226,7 @@ export async function ensureSeedData(): Promise<Exam[]> {
       part3ActiveCount: 4,
       maxScore: 7,
     },
-    answerKeys: [
+      answerKeys: [
       {
         examCode: '440',
         part1: {
@@ -215,6 +254,10 @@ export async function ensureSeedData(): Promise<Exam[]> {
           4: '88',
         },
       },
+    ],
+    roster: [
+      { sbd: '111203', fullName: 'Ng. Phan Hồng Thắm', className: '11A1' },
+      { sbd: '114200', fullName: 'Nguyễn Thanh Thảo', className: '11A1' },
     ],
     createdAt: now,
     updatedAt: now,

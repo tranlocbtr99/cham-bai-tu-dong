@@ -123,6 +123,12 @@ export interface AnswerKey {
   part3: Record<number, string>;
 }
 
+export interface StudentRosterEntry {
+  sbd: string;
+  fullName: string;
+  className?: string;
+}
+
 export interface Exam {
   id: string;
   name: string;
@@ -132,6 +138,7 @@ export interface Exam {
   templateId: string;
   scoring: ScoringConfig;
   answerKeys: AnswerKey[];
+  roster?: StudentRosterEntry[];
   createdAt: string;
   updatedAt: string;
 }

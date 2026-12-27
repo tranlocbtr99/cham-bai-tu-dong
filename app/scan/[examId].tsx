@@ -19,7 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Button, Surface } from 'react-native-paper';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, RADIUS, SPACING } from '@/constants/theme';
-import { addGradedPaper, loadExams, loadSettings } from '@/storage/storage';
+import { addGradedPaper, loadExams, loadSettings, lookupStudentBySbd } from '@/storage/storage';
 import { getTemplateById } from '@/omr/templates';
 import { gradeRawResult, readSheetFromJpeg } from '@/omr/omrEngine';
 import { Exam, GradedPaper } from '@/types';
@@ -90,8 +90,8 @@ export default function ScanScreen() {
     try {
       const manipulated = await ImageManipulator.manipulateAsync(
         uri,
-        [{ resize: { width: 900 } }],
-        { compress: 0.85, format: ImageManipulator.SaveFormat.JPEG, base64: true }
+        [{ resize: { width: 1400 } }],
+        { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG, base64: true }
       );
 
       if (!manipulated.base64) {
@@ -119,6 +119,11 @@ export default function ScanScreen() {
         imageWidth: width,
         imageHeight: height,
       });
+
+      const studentMatch = lookupStudentBySbd(exam, paper.studentSbd);
+      if (studentMatch) {
+        paper.studentName = studentMatch.fullName;
+      }
 
       await addGradedPaper(paper);
       setSessionCount((c) => c + 1);
@@ -348,112 +353,144 @@ export default function ScanScreen() {
         </SafeAreaView>
       </View>
 
-      {/* Instant Graded Result Modal */}
+      {/* Instant Giant Score Overlay directly on camera screen (so teacher can write score immediately!) */}
       <Modal
         visible={Boolean(gradedResult)}
-        animationType="slide"
+        animationType="fade"
         transparent
         onRequestClose={() => setGradedResult(null)}
       >
         <View style={styles.modalBackdrop}>
-          <Surface style={styles.resultSheet} elevation={4}>
+          <Surface style={styles.resultSheet} elevation={5}>
             <View style={styles.dragHandle} />
-            {gradedResult && (
-              <>
-                <ScrollView
-                  contentContainerStyle={styles.resultScroll}
-                  showsVerticalScrollIndicator={false}
-                >
-                  <View style={styles.resultTop}>
-                    <View style={{ flex: 1, marginRight: 10 }}>
-                      <Text style={styles.resultLabel}>KẾT QUẢ CHẤM NHANH</Text>
-                      <Text style={styles.resultSbd} numberOfLines={1}>
-                        SBD: {gradedResult.studentSbd || 'Chưa nhận diện'} • Mã{' '}
-                        {gradedResult.examCode}
+            {gradedResult && (() => {
+              const ratio = gradedResult.maxScore > 0 ? gradedResult.score / gradedResult.maxScore : 0;
+              const scoreColor =
+                ratio >= 0.8
+                  ? COLORS.successDark
+                  : ratio >= 0.65
+                  ? COLORS.primaryDark
+                  : ratio >= 0.5
+                  ? COLORS.warningDark
+                  : COLORS.dangerDark;
+              const scoreBg =
+                ratio >= 0.8
+                  ? COLORS.successLight
+                  : ratio >= 0.65
+                  ? COLORS.primarySoft
+                  : ratio >= 0.5
+                  ? COLORS.warningLight
+                  : COLORS.dangerLight;
+
+              return (
+                <>
+                  <ScrollView
+                    contentContainerStyle={styles.resultScroll}
+                    showsVerticalScrollIndicator={false}
+                  >
+                    {/* Hero Giant Score Card */}
+                    <View style={[styles.giantScoreCard, { backgroundColor: scoreBg }]}>
+                      <Text style={[styles.giantLabel, { color: scoreColor }]}>
+                        ĐIỂM BÀI THI • MÃ ĐỀ {gradedResult.examCode}
+                      </Text>
+                      <View style={styles.giantScoreRow}>
+                        <Text style={[styles.giantScoreNum, { color: scoreColor }]}>
+                          {gradedResult.score.toFixed(2)}
+                        </Text>
+                        <Text style={[styles.giantScoreMax, { color: scoreColor }]}>
+                          / {gradedResult.maxScore}
+                        </Text>
+                      </View>
+                      <Text style={styles.giantStudentName} numberOfLines={1}>
+                        {gradedResult.studentName ||
+                          (gradedResult.studentSbd ? `SBD: ${gradedResult.studentSbd}` : 'Chưa rõ SBD')}
+                      </Text>
+                      <Text style={styles.giantStudentMeta}>
+                        SBD: {gradedResult.studentSbd || 'Chưa nhận diện'}
+                        {gradedResult.studentSbd.length > 0 && gradedResult.studentSbd.length < 6
+                          ? ' (thiếu số!)'
+                          : ''}
                       </Text>
                     </View>
-                    <View style={styles.bigScorePill}>
-                      <Text style={styles.bigScoreText}>{gradedResult.score.toFixed(2)}</Text>
-                      <Text style={styles.bigScoreMax}>/{gradedResult.maxScore}</Text>
-                    </View>
-                  </View>
 
-                  <View style={styles.breakdownRow}>
-                    <View style={styles.breakItem}>
-                      <Text style={styles.breakLabel}>Phần I</Text>
-                      <Text style={styles.breakVal}>{gradedResult.part1Score}đ</Text>
-                      <Text style={styles.breakSub}>{gradedResult.part1CorrectCount} đúng</Text>
+                    <View style={styles.breakdownRow}>
+                      <View style={styles.breakItem}>
+                        <Text style={styles.breakLabel}>Phần I</Text>
+                        <Text style={styles.breakVal}>{gradedResult.part1Score}đ</Text>
+                        <Text style={styles.breakSub}>{gradedResult.part1CorrectCount} đúng</Text>
+                      </View>
+                      <View style={styles.breakItem}>
+                        <Text style={styles.breakLabel}>Phần II</Text>
+                        <Text style={styles.breakVal}>{gradedResult.part2Score}đ</Text>
+                        <Text style={styles.breakSub}>
+                          {gradedResult.part2CorrectSubCount} ý đúng
+                        </Text>
+                      </View>
+                      <View style={styles.breakItem}>
+                        <Text style={styles.breakLabel}>Phần III</Text>
+                        <Text style={styles.breakVal}>{gradedResult.part3Score}đ</Text>
+                        <Text style={styles.breakSub}>{gradedResult.part3CorrectCount} đúng</Text>
+                      </View>
                     </View>
-                    <View style={styles.breakItem}>
-                      <Text style={styles.breakLabel}>Phần II</Text>
-                      <Text style={styles.breakVal}>{gradedResult.part2Score}đ</Text>
-                      <Text style={styles.breakSub}>
-                        {gradedResult.part2CorrectSubCount} ý đúng
-                      </Text>
-                    </View>
-                    <View style={styles.breakItem}>
-                      <Text style={styles.breakLabel}>Phần III</Text>
-                      <Text style={styles.breakVal}>{gradedResult.part3Score}đ</Text>
-                      <Text style={styles.breakSub}>{gradedResult.part3CorrectCount} đúng</Text>
-                    </View>
-                  </View>
 
-                  <AnnotatedSheetView
-                    imageUri={gradedResult.imageUri}
-                    imageWidth={gradedResult.imageWidth}
-                    imageHeight={gradedResult.imageHeight}
-                    overlays={gradedResult.overlays}
-                  />
+                    <AnnotatedSheetView
+                      imageUri={gradedResult.imageUri}
+                      imageWidth={gradedResult.imageWidth}
+                      imageHeight={gradedResult.imageHeight}
+                      overlays={gradedResult.overlays}
+                    />
 
-                  <View style={styles.legendRow}>
-                    <View style={styles.legendItem}>
-                      <View style={[styles.legendDot, { backgroundColor: COLORS.success }]} />
-                      <Text style={styles.legendText}>Đúng</Text>
+                    <View style={styles.legendRow}>
+                      <View style={styles.legendItem}>
+                        <View style={[styles.legendDot, { backgroundColor: COLORS.success }]} />
+                        <Text style={styles.legendText}>Đúng</Text>
+                      </View>
+                      <View style={styles.legendItem}>
+                        <View style={[styles.legendDot, { backgroundColor: COLORS.danger }]} />
+                        <Text style={styles.legendText}>Sai</Text>
+                      </View>
+                      <View style={styles.legendItem}>
+                        <View style={[styles.legendDot, { backgroundColor: COLORS.primary }]} />
+                        <Text style={styles.legendText}>Đáp án đúng</Text>
+                      </View>
                     </View>
-                    <View style={styles.legendItem}>
-                      <View style={[styles.legendDot, { backgroundColor: COLORS.danger }]} />
-                      <Text style={styles.legendText}>Sai</Text>
-                    </View>
-                    <View style={styles.legendItem}>
-                      <View style={[styles.legendDot, { backgroundColor: COLORS.primary }]} />
-                      <Text style={styles.legendText}>Đáp án đúng</Text>
-                    </View>
-                  </View>
-                </ScrollView>
+                  </ScrollView>
 
-                {/* Sticky modal footer ensures one-thumb next scan */}
-                <View
-                  style={[
-                    styles.modalFooter,
-                    { paddingBottom: Math.max(insets.bottom, SPACING.md) },
-                  ]}
-                >
-                  <Button
-                    mode="outlined"
-                    onPress={() => {
-                      const pid = gradedResult.id;
-                      setGradedResult(null);
-                      router.push(`/paper/${pid}`);
-                    }}
-                    style={styles.detailBtn}
-                    contentStyle={styles.modalBtnContent}
-                    labelStyle={styles.modalBtnLabel}
+                  <View
+                    style={[
+                      styles.modalFooter,
+                      { paddingBottom: Math.max(insets.bottom, SPACING.md) },
+                    ]}
                   >
-                    Chi tiết
-                  </Button>
-                  <Button
-                    mode="contained"
-                    onPress={() => setGradedResult(null)}
-                    style={styles.nextBtn}
-                    contentStyle={styles.modalBtnContent}
-                    labelStyle={styles.modalBtnLabel}
-                    icon={({ size, color }) => <Ionicons name="camera" size={size} color={color} />}
-                  >
-                    Chấm bài tiếp
-                  </Button>
-                </View>
-              </>
-            )}
+                    <Button
+                      mode="outlined"
+                      onPress={() => {
+                        const pid = gradedResult.id;
+                        setGradedResult(null);
+                        router.push(`/paper/${pid}`);
+                      }}
+                      style={styles.detailBtn}
+                      contentStyle={styles.modalBtnContent}
+                      labelStyle={styles.modalBtnLabel}
+                    >
+                      Sửa / Chi tiết
+                    </Button>
+                    <Button
+                      mode="contained"
+                      onPress={() => setGradedResult(null)}
+                      style={styles.nextBtn}
+                      contentStyle={styles.modalBtnContent}
+                      labelStyle={styles.modalBtnLabel}
+                      icon={({ size, color }) => (
+                        <Ionicons name="camera" size={size} color={color} />
+                      )}
+                    >
+                      Chấm bài tiếp
+                    </Button>
+                  </View>
+                </>
+              );
+            })()}
           </Surface>
         </View>
       </Modal>
@@ -657,7 +694,29 @@ const styles = StyleSheet.create({
     marginTop: 10,
     marginBottom: 4,
   },
-  resultScroll: { paddingHorizontal: SPACING.xl, paddingTop: SPACING.md, paddingBottom: 16, gap: 14 },
+  resultScroll: { paddingHorizontal: SPACING.xl, paddingTop: SPACING.md, paddingBottom: 16, gap: 12 },
+  giantScoreCard: {
+    borderRadius: RADIUS.xl,
+    paddingVertical: 16,
+    paddingHorizontal: 18,
+    alignItems: 'center',
+  },
+  giantLabel: { fontSize: 11, fontWeight: '800', letterSpacing: 0.7 },
+  giantScoreRow: { flexDirection: 'row', alignItems: 'baseline', marginTop: 2 },
+  giantScoreNum: { fontSize: 56, fontWeight: '900', lineHeight: 62, letterSpacing: -1.5 },
+  giantScoreMax: { fontSize: 20, fontWeight: '700', marginLeft: 4, opacity: 0.8 },
+  giantStudentName: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: COLORS.text,
+    marginTop: 4,
+  },
+  giantStudentMeta: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+    marginTop: 2,
+  },
   resultTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',

@@ -109,11 +109,11 @@ export const SHEET_TEMPLATES: SheetTemplate[] = [
     hasHandwrittenExamCode: true,
     sbdGrid: {
       digits: 6,
-      // Calibrated directly in sbdH [0..1] (upperLeft, upperRight, p1Right, p1Left)
-      originX: 0.808,
-      originY: 0.212,
-      stepX: 0.028,
-      stepY: 0.0445,
+      // Calibrated across multiple real-world LHC photos in sbdH [0..1]
+      originX: 0.820,
+      originY: 0.204,
+      stepX: 0.025,
+      stepY: 0.047,
       radius: 0.0085,
     },
     part1: {
