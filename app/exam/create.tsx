@@ -54,6 +54,10 @@ export default function CreateExamScreen() {
   const [p1Count, setP1Count] = useState(String(initialCounts.p1));
   const [p1Pts, setP1Pts] = useState(String(tpl.part1.defaultPointsPerQuestion));
   const [p2Count, setP2Count] = useState(String(initialCounts.p2));
+  const [p2Pts1, setP2Pts1] = useState(String(tpl.part2.progressivePoints[0]));
+  const [p2Pts2, setP2Pts2] = useState(String(tpl.part2.progressivePoints[1]));
+  const [p2Pts3, setP2Pts3] = useState(String(tpl.part2.progressivePoints[2]));
+  const [p2Pts4, setP2Pts4] = useState(String(tpl.part2.progressivePoints[3]));
   const [p3Count, setP3Count] = useState(String(initialCounts.p3));
   const [p3Pts, setP3Pts] = useState(String(tpl.part3.defaultPointsPerQuestion));
   const [defaultExamCode, setDefaultExamCode] = useState('440');
@@ -66,6 +70,10 @@ export default function CreateExamScreen() {
     setP1Count(String(counts.p1));
     setP1Pts(String(next.part1.defaultPointsPerQuestion));
     setP2Count(String(counts.p2));
+    setP2Pts1(String(next.part2.progressivePoints[0]));
+    setP2Pts2(String(next.part2.progressivePoints[1]));
+    setP2Pts3(String(next.part2.progressivePoints[2]));
+    setP2Pts4(String(next.part2.progressivePoints[3]));
     setP3Count(String(counts.p3));
     setP3Pts(String(next.part3.defaultPointsPerQuestion));
   };
@@ -81,10 +89,16 @@ export default function CreateExamScreen() {
       ? Math.min(tpl.part3.totalQuestions, Math.max(0, parseInt(p3Count, 10) || 0))
       : 0;
     const pts1 = parseDecimal(p1Pts, tpl.part1.defaultPointsPerQuestion);
+    const pts2: [number, number, number, number] = [
+      parseDecimal(p2Pts1, tpl.part2.progressivePoints[0]),
+      parseDecimal(p2Pts2, tpl.part2.progressivePoints[1]),
+      parseDecimal(p2Pts3, tpl.part2.progressivePoints[2]),
+      parseDecimal(p2Pts4, tpl.part2.progressivePoints[3]),
+    ];
     const pts3 = parseDecimal(p3Pts, tpl.part3.defaultPointsPerQuestion);
-    const maxScore = Math.round((c1 * pts1 + c2 * 1.0 + c3 * pts3) * 100) / 100;
-    return { c1, c2, c3, pts1, pts3, maxScore, totalQuestions: c1 + c2 + c3 };
-  }, [tpl, p1Count, p1Pts, p2Count, p3Count, p3Pts]);
+    const maxScore = Math.round((c1 * pts1 + c2 * pts2[3] + c3 * pts3) * 100) / 100;
+    return { c1, c2, c3, pts1, pts2, pts3, maxScore, totalQuestions: c1 + c2 + c3 };
+  }, [tpl, p1Count, p1Pts, p2Count, p2Pts1, p2Pts2, p2Pts3, p2Pts4, p3Count, p3Pts]);
 
   const handleCreate = async () => {
     if (submitting) return;
@@ -110,7 +124,7 @@ export default function CreateExamScreen() {
         scoring: {
           part1PointsPerQuestion: scorePreview.pts1,
           part1ActiveCount: scorePreview.c1,
-          part2ProgressivePoints: tpl.part2.progressivePoints,
+          part2ProgressivePoints: scorePreview.pts2,
           part2ActiveCount: scorePreview.c2,
           part3PointsPerQuestion: scorePreview.pts3,
           part3ActiveCount: scorePreview.c3,
@@ -288,7 +302,19 @@ export default function CreateExamScreen() {
             <>
               <Divider style={styles.divider} />
               <View style={styles.partGroup}>
-                <Text style={styles.partGroupTitle}>Phần II — Đúng / Sai</Text>
+                <View style={styles.partHeaderRow}>
+                  <Text style={styles.partGroupTitle}>Phần II — Đúng / Sai</Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setP2Pts1(String(tpl.part2.progressivePoints[0]));
+                      setP2Pts2(String(tpl.part2.progressivePoints[1]));
+                      setP2Pts3(String(tpl.part2.progressivePoints[2]));
+                      setP2Pts4(String(tpl.part2.progressivePoints[3]));
+                    }}
+                  >
+                    <Text style={styles.resetLink}>Đặt lại mặc định</Text>
+                  </TouchableOpacity>
+                </View>
                 <TextInput
                   mode="outlined"
                   dense
@@ -299,8 +325,53 @@ export default function CreateExamScreen() {
                   style={styles.paperInput}
                   outlineStyle={styles.inputOutline}
                 />
+                <Text style={styles.subLabel}>Điểm theo số ý đúng mỗi câu:</Text>
+                <View style={styles.row2}>
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    label="Đúng 1 ý"
+                    value={p2Pts1}
+                    onChangeText={setP2Pts1}
+                    keyboardType="decimal-pad"
+                    style={[styles.paperInput, { flex: 1 }]}
+                    outlineStyle={styles.inputOutline}
+                  />
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    label="Đúng 2 ý"
+                    value={p2Pts2}
+                    onChangeText={setP2Pts2}
+                    keyboardType="decimal-pad"
+                    style={[styles.paperInput, { flex: 1 }]}
+                    outlineStyle={styles.inputOutline}
+                  />
+                </View>
+                <View style={styles.row2}>
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    label="Đúng 3 ý"
+                    value={p2Pts3}
+                    onChangeText={setP2Pts3}
+                    keyboardType="decimal-pad"
+                    style={[styles.paperInput, { flex: 1 }]}
+                    outlineStyle={styles.inputOutline}
+                  />
+                  <TextInput
+                    mode="outlined"
+                    dense
+                    label="Đúng 4 ý"
+                    value={p2Pts4}
+                    onChangeText={setP2Pts4}
+                    keyboardType="decimal-pad"
+                    style={[styles.paperInput, { flex: 1 }]}
+                    outlineStyle={styles.inputOutline}
+                  />
+                </View>
                 <Text style={styles.hint}>
-                  Chuẩn Bộ GD&ĐT: 1 ý = 0.1đ • 2 ý = 0.25đ • 3 ý = 0.5đ • 4 ý = 1.0đ
+                  Mặc định Bộ GD&ĐT: 1 ý = 0.1đ • 2 ý = 0.25đ • 3 ý = 0.5đ • 4 ý = 1.0đ (bạn có thể tùy chỉnh, VD: mỗi ý 0.25 → 0.25 / 0.5 / 0.75 / 1.0)
                 </Text>
               </View>
             </>
@@ -410,7 +481,14 @@ const styles = StyleSheet.create({
   totalChipTextOk: { color: COLORS.successDark, fontSize: 12, fontWeight: '800' },
   totalChipTextWarn: { color: COLORS.warningDark, fontSize: 12, fontWeight: '800' },
   partGroup: { gap: 8 },
+  partHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   partGroupTitle: { fontSize: 13, fontWeight: '700', color: COLORS.primaryDark },
+  resetLink: { fontSize: 12, fontWeight: '600', color: COLORS.primary },
+  subLabel: { fontSize: 12, fontWeight: '600', color: COLORS.textSecondary, marginTop: 2 },
   divider: { backgroundColor: COLORS.borderLight },
   hint: { fontSize: 11, color: COLORS.textMuted, lineHeight: 16 },
   submitBtn: { borderRadius: RADIUS.lg, marginTop: 2 },
