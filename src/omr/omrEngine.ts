@@ -758,8 +758,71 @@ export function detectSheetFiducials(
 }
 
 /**
+ * Fast inner-bubble luminance sampler: evaluates a small inner square (0.58 * r)
+ * across a 5-point cross (0.22 * r) and returns the darkest core mean luminance.
+ * Never samples outside the bubble circle, so vertical table borders & printed digits
+ * adjacent to Part III Col 1 / Col 4 cannot contaminate the score.
+ */
+function sampleBubbleInnerDarkness(img: GrayImage, cx: number, cy: number, r: number): number {
+  const innerR = Math.max(2, Math.round(r * 0.58));
+  const d = Math.max(1, Math.round(r * 0.22));
+  let minMean = rectMean(img, cx - innerR, cy - innerR, cx + innerR, cy + innerR);
+  const m1 = rectMean(img, cx + d - innerR, cy - innerR, cx + d + innerR, cy + innerR);
+  if (m1 < minMean) minMean = m1;
+  const m2 = rectMean(img, cx - d - innerR, cy - innerR, cx - d + innerR, cy + innerR);
+  if (m2 < minMean) minMean = m2;
+  const m3 = rectMean(img, cx - innerR, cy + d - innerR, cx + innerR, cy + d + innerR);
+  if (m3 < minMean) minMean = m3;
+  const m4 = rectMean(img, cx - innerR, cy - d - innerR, cx + innerR, cy - d + innerR);
+  if (m4 < minMean) minMean = m4;
+  return minMean;
+}
+
+/**
+ * Detrended column-local bubble scorer: compares each bubble against the 2nd-brightest
+ * vertical neighbor within [i-2, i-1, i+1, i+2] in the same column.
+ * Immune to BOTH vertical table borders/printed digits AND smooth top-to-bottom lighting gradients.
+ */
+function scoreColumnDetrended(innerMeans: number[]): number[] {
+  const n = innerMeans.length;
+  const out: number[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const neighbors: number[] = [];
+    for (const off of [-2, -1, 1, 2]) {
+      const j = i + off;
+      if (j >= 0 && j < n) neighbors.push(innerMeans[j]);
+    }
+    neighbors.sort((a, b) => b - a);
+    const localBg = neighbors.length >= 2 ? neighbors[1] : neighbors[0] ?? innerMeans[i];
+    out[i] = Math.max(0, (localBg - innerMeans[i]) / Math.max(localBg, 80));
+  }
+  return out;
+}
+
+/**
+ * Normalizes a group of inner bubble luminances against that same group's empty-bubble
+ * baseline (average of top 2 brightest for <=4 options; 75th percentile for larger groups).
+ * 100% immune to nearby vertical table borders and printed numbers.
+ */
+function scoreBubbleGroupRelative(innerMeans: number[]): number[] {
+  if (innerMeans.length === 0) return [];
+  const sorted = [...innerMeans].sort((a, b) => a - b);
+  let bgMean: number;
+  if (sorted.length <= 4) {
+    bgMean =
+      sorted.length >= 2
+        ? (sorted[sorted.length - 1] + sorted[sorted.length - 2]) * 0.5
+        : sorted[sorted.length - 1];
+  } else {
+    bgMean = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.75))];
+  }
+  const denom = Math.max(bgMean, 80);
+  return innerMeans.map((m) => Math.max(0, (bgMean - m) / denom));
+}
+
+/**
  * Measures how darkly filled a circular bubble is at pixel (cx, cy) with pixel radius r.
- * Returns a darkness contrast score in [0..1], where > ~0.18 indicates a pencil-filled bubble.
+ * Single-point fast lookup (used for coarse SBD alignment).
  */
 function sampleBubbleFillScoreOnce(img: GrayImage, cx: number, cy: number, r: number): number {
   const innerR = Math.max(2, Math.round(r * 0.65));
@@ -777,9 +840,7 @@ function sampleBubbleFillScoreOnce(img: GrayImage, cx: number, cy: number, r: nu
 }
 
 /**
- * Measures how darkly filled a circular bubble is at pixel (cx, cy) with pixel radius r.
- * Evaluates a 5-point cross micro-peak so slightly shifted or curled bubbles still hit
- * their dark core cleanly (5 O(1) integral-image lookups).
+ * Public 5-point cross micro-peak bubble fill scorer (retained for external diagnostics).
  */
 export function sampleBubbleFillScore(img: GrayImage, cx: number, cy: number, r: number): number {
   const d = Math.max(1, Math.round(r * 0.28));
@@ -905,8 +966,12 @@ function classifyBubbleGroup(
     return { index: -1, isMultiple: false, bestScore: best };
   }
 
-  // Check if a second bubble is also clearly filled (duplicate mark)
-  if (second >= absThreshold && second - median >= gapThreshold && best - second < 0.08) {
+  // Check if a second bubble is also genuinely filled (strict guard prevents false MULTI)
+  if (
+    second >= absThreshold * 1.15 &&
+    second - median >= gapThreshold * 1.25 &&
+    second >= best * 0.72
+  ) {
     return { index: bestIdx, isMultiple: true, bestScore: best };
   }
 
@@ -1017,41 +1082,42 @@ export function readSheetFromJpeg(
       template.fiducialMode === 'lhc_multi_anchor' && fiducials.upperLeft && fiducials.upperRight;
     const H = useUpperSpace ? sbdH : mainH;
 
-    // Unsupervised micro-alignment: find small (du, dv, stepX scale) that maximizes
-    // balanced contrast across all digit columns (handles printer margin & curl variance).
+    // Fast coarse-to-fine unsupervised SBD alignment (single-point lookup: ~12x faster)
     let bestDu = 0;
     let bestDv = 0;
     let bestStepScale = 1;
     let bestAlignScore = -1;
-    const duRange = useUpperSpace
-      ? [-0.024, -0.018, -0.012, -0.006, 0, 0.006, 0.012, 0.018, 0.024]
-      : [0];
-    const dvRange = useUpperSpace ? [-0.018, -0.010, -0.004, 0, 0.006, 0.012, 0.018] : [0];
-    const stepScales = useUpperSpace ? [1.0, 1.06, 1.12] : [1.0];
+    const coarseDu = useUpperSpace ? [-0.024, -0.016, -0.008, 0, 0.008, 0.016, 0.024] : [0];
+    const coarseDv = useUpperSpace ? [-0.016, -0.008, 0, 0.008, 0.016] : [0];
+    const stepScales = useUpperSpace ? [1.0, 1.08] : [1.0];
     const prSbd = grid.radius * approxSheetWidth;
 
-    for (const stepScale of stepScales) {
+    const evalSbdShift = (du: number, dv: number, stepScale: number): number => {
       const effStepX = grid.stepX * stepScale;
-      for (const du of duRange) {
-        for (const dv of dvRange) {
-          let totalContrast = 0;
-          for (let col = 0; col < grid.digits; col++) {
-            let maxS = 0;
-            const colScores: number[] = [];
-            for (let digit = 0; digit < 10; digit++) {
-              const pt = applyHomography(
-                H,
-                grid.originX + du + col * effStepX,
-                grid.originY + dv + digit * grid.stepY
-              );
-              const sc = sampleBubbleFillScore(img, pt.x, pt.y, prSbd);
-              colScores.push(sc);
-              if (sc > maxS) maxS = sc;
-            }
-            colScores.sort((a, b) => a - b);
-            // Cap per-column contribution so all 6 columns align evenly
-            totalContrast += Math.min(0.28, Math.max(0, maxS - colScores[5]));
-          }
+      let totalContrast = 0;
+      for (let col = 0; col < grid.digits; col++) {
+        let maxS = 0;
+        const colScores: number[] = [];
+        for (let digit = 0; digit < 10; digit++) {
+          const pt = applyHomography(
+            H,
+            grid.originX + du + col * effStepX,
+            grid.originY + dv + digit * grid.stepY
+          );
+          const sc = sampleBubbleFillScoreOnce(img, pt.x, pt.y, prSbd);
+          colScores.push(sc);
+          if (sc > maxS) maxS = sc;
+        }
+        colScores.sort((a, b) => a - b);
+        totalContrast += Math.min(0.28, Math.max(0, maxS - colScores[5]));
+      }
+      return totalContrast;
+    };
+
+    for (const stepScale of stepScales) {
+      for (const du of coarseDu) {
+        for (const dv of coarseDv) {
+          const totalContrast = evalSbdShift(du, dv, stepScale);
           if (totalContrast > bestAlignScore) {
             bestAlignScore = totalContrast;
             bestDu = du;
@@ -1062,18 +1128,36 @@ export function readSheetFromJpeg(
       }
     }
 
+    // Refine ±0.004 around coarse optimum
+    if (useUpperSpace) {
+      const baseDu = bestDu;
+      const baseDv = bestDv;
+      for (const ddu of [-0.004, 0, 0.004]) {
+        for (const ddv of [-0.004, 0, 0.004]) {
+          if (ddu === 0 && ddv === 0) continue;
+          const totalContrast = evalSbdShift(baseDu + ddu, baseDv + ddv, bestStepScale);
+          if (totalContrast > bestAlignScore) {
+            bestAlignScore = totalContrast;
+            bestDu = baseDu + ddu;
+            bestDv = baseDv + ddv;
+          }
+        }
+      }
+    }
+
     const finalStepX = grid.stepX * bestStepScale;
     for (let col = 0; col < grid.digits; col++) {
-      const scores: number[] = [];
+      const innerMeans: number[] = [];
       const pts: Point2D[] = [];
       for (let digit = 0; digit < 10; digit++) {
         const u = grid.originX + bestDu + col * finalStepX;
         const v = grid.originY + bestDv + digit * grid.stepY;
         const pt = applyHomography(H, u, v);
         pts.push(pt);
-        scores.push(sampleBubbleFillScore(img, pt.x, pt.y, prSbd));
+        innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, prSbd));
       }
-      const cls = classifyBubbleGroup(scores, 0.11, 0.035);
+      const scores = scoreColumnDetrended(innerMeans);
+      const cls = classifyBubbleGroup(scores, 0.18, 0.09);
       if (cls.index >= 0) {
         sbd += String(cls.index);
         bubbleCenters.sbd.push({
@@ -1091,14 +1175,15 @@ export function readSheetFromJpeg(
   if (template.examCodeGrid) {
     const grid = template.examCodeGrid;
     for (let col = 0; col < grid.digits; col++) {
-      const scores: number[] = [];
+      const innerMeans: number[] = [];
       for (let digit = 0; digit < 10; digit++) {
         const u = grid.originX + col * grid.stepX;
         const v = grid.originY + digit * grid.stepY;
         const pt = applyHomography(mainH, u, v);
-        scores.push(sampleBubbleFillScore(img, pt.x, pt.y, grid.radius * approxSheetWidth));
+        innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, grid.radius * approxSheetWidth));
       }
-      const cls = classifyBubbleGroup(scores, 0.135, 0.04);
+      const scores = scoreColumnDetrended(innerMeans);
+      const cls = classifyBubbleGroup(scores, 0.18, 0.09);
       if (cls.index >= 0) examCode += String(cls.index);
     }
   }
@@ -1112,20 +1197,21 @@ export function readSheetFromJpeg(
     for (const block of template.part1.blocks) {
       for (let r = 0; r < block.count; r++) {
         const qNum = block.startQuestion + r;
-        const scores: number[] = [];
+        const innerMeans: number[] = [];
         for (let c = 0; c < block.options.length; c++) {
           const u = block.originX + c * block.stepX;
           const v = block.originY + r * block.stepY;
           const pt = applyHomography(H, u, v);
           const pr = block.radius * approxSheetWidth;
-          scores.push(sampleBubbleFillScore(img, pt.x, pt.y, pr));
+          innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, pr));
           bubbleCenters.part1[`${qNum}_${block.options[c]}`] = {
             x: pt.x / img.width,
             y: pt.y / img.height,
             r: pr / img.width,
           };
         }
-        const cls = classifyBubbleGroup(scores, 0.145, 0.05);
+        const scores = scoreBubbleGroupRelative(innerMeans);
+        const cls = classifyBubbleGroup(scores, 0.22, 0.11);
         if (cls.isMultiple) {
           part1[qNum] = 'MULTI';
         } else if (cls.index >= 0) {
@@ -1149,6 +1235,9 @@ export function readSheetFromJpeg(
 
     for (const q of template.part2.questions) {
       const ans: Record<'a' | 'b' | 'c' | 'd', TrueFalseValue> = { a: '', b: '', c: '', d: '' };
+      const pairMeans: { sub: 'a' | 'b' | 'c' | 'd'; meanT: number; meanF: number }[] = [];
+      const allMeans: number[] = [];
+
       for (let r = 0; r < q.subItems.length; r++) {
         const sub = q.subItems[r];
         const v = q.originY + r * q.stepY;
@@ -1157,8 +1246,8 @@ export function readSheetFromJpeg(
         const ptF = applyHomography(H, q.originX + q.stepX, v);
         const pr = q.radius * approxSheetWidth;
 
-        const scoreT = sampleBubbleFillScore(img, ptT.x, ptT.y, pr);
-        const scoreF = sampleBubbleFillScore(img, ptF.x, ptF.y, pr);
+        const meanT = sampleBubbleInnerDarkness(img, ptT.x, ptT.y, pr);
+        const meanF = sampleBubbleInnerDarkness(img, ptF.x, ptF.y, pr);
 
         bubbleCenters.part2[`${q.questionNumber}_${sub}_T`] = {
           x: ptT.x / img.width,
@@ -1171,12 +1260,26 @@ export function readSheetFromJpeg(
           r: pr / img.width,
         };
 
-        const thr = 0.145;
-        if (scoreT >= 0.16 && scoreF >= 0.16 && Math.abs(scoreT - scoreF) < 0.06) {
+        pairMeans.push({ sub, meanT, meanF });
+        allMeans.push(meanT, meanF);
+      }
+
+      // Compute empty-bubble baseline across all 8 bubbles of this question (at least 4 are empty)
+      allMeans.sort((a, b) => a - b);
+      const qBgMean =
+        allMeans[Math.min(allMeans.length - 1, Math.floor(allMeans.length * 0.75))];
+      const denom = Math.max(qBgMean, 80);
+
+      for (const { sub, meanT, meanF } of pairMeans) {
+        const scoreT = Math.max(0, (qBgMean - meanT) / denom);
+        const scoreF = Math.max(0, (qBgMean - meanF) / denom);
+
+        const thr = 0.22;
+        if (scoreT >= 0.28 && scoreF >= 0.28 && Math.abs(scoreT - scoreF) < 0.09) {
           ans[sub] = ''; // both marked -> invalid
-        } else if (scoreT >= thr && scoreT > scoreF + 0.035) {
+        } else if (scoreT >= thr && scoreT > scoreF + 0.08) {
           ans[sub] = 'T';
-        } else if (scoreF >= thr && scoreF > scoreT + 0.035) {
+        } else if (scoreF >= thr && scoreF > scoreT + 0.08) {
           ans[sub] = 'F';
         }
       }
@@ -1203,7 +1306,7 @@ export function readSheetFromJpeg(
           }
         }
 
-        const scores: number[] = [];
+        const innerMeans: number[] = [];
         const pts: Point2D[] = [];
         const pr = q.radius * approxSheetWidth;
 
@@ -1212,10 +1315,11 @@ export function readSheetFromJpeg(
           const v = q.originY + cand.rowIdx * q.stepY;
           const pt = applyHomography(H, u, v);
           pts.push(pt);
-          scores.push(sampleBubbleFillScore(img, pt.x, pt.y, pr));
+          innerMeans.push(sampleBubbleInnerDarkness(img, pt.x, pt.y, pr));
         }
 
-        const cls = classifyBubbleGroup(scores, 0.16, 0.065);
+        const scores = scoreColumnDetrended(innerMeans);
+        const cls = classifyBubbleGroup(scores, 0.20, 0.11);
         if (cls.isMultiple) {
           hasMultipleInAnyCol = true;
           if (cls.index >= 0) {
