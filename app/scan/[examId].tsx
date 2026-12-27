@@ -373,18 +373,8 @@ export default function ScanScreen() {
   return (
     <View style={styles.darkContainer}>
       <StatusBar style="light" />
-      {isFocused && (
-        <CameraView
-          ref={cameraRef}
-          style={StyleSheet.absoluteFill}
-          facing="back"
-          enableTorch={torchActive}
-        />
-      )}
-
-      {/* Structured flex overlay guarantees viewfinder never overlaps Top or Bottom HUD */}
-      <View style={styles.hudColumn} pointerEvents="box-none">
-        {/* Top HUD */}
+      <View style={styles.hudColumn}>
+        {/* Top Header Bar (above the 3:4 camera box) */}
         <SafeAreaView style={styles.topHud} edges={['top']}>
           <View style={styles.topBar}>
             <TouchableOpacity
@@ -477,14 +467,25 @@ export default function ScanScreen() {
           )}
         </SafeAreaView>
 
-        {/* Alignment Viewfinder Guide with live 4-corner Red -> Green target boxes */}
-        <View style={styles.guideContainer} pointerEvents="none">
+        {/* Tight 3:4 Portrait Camera Box (1-to-1 with captured photo corners like UnT) */}
+        <View style={styles.cameraBox}>
+          {isFocused && (
+            <CameraView
+              ref={cameraRef}
+              style={StyleSheet.absoluteFill}
+              facing="back"
+              ratio="4:3"
+              enableTorch={torchActive}
+            />
+          )}
+
           <View
             style={[
-              styles.guideFrame,
-              autoScan && styles.guideFrameAuto,
-              cornerState.allLocked && styles.guideFrameLocked,
+              styles.cameraOverlay,
+              autoScan && styles.cameraOverlayAuto,
+              cornerState.allLocked && styles.cameraOverlayLocked,
             ]}
+            pointerEvents="none"
           >
             {/* Top-center live mode & corner lock badge */}
             <View
@@ -510,10 +511,10 @@ export default function ScanScreen() {
                 { key: 'br', pos: styles.cornerBoxBR, state: cornerState.br },
               ] as const
             ).map(({ key, pos, state }) => {
-              const snapLeft = Math.round(((state.rx ?? 0.5) * 78) - 9);
-              const snapTop = Math.round(((state.ry ?? 0.5) * 78) - 9);
-              const clampedLeft = Math.max(2, Math.min(56, snapLeft));
-              const clampedTop = Math.max(2, Math.min(56, snapTop));
+              const snapLeft = Math.round(((state.rx ?? 0.5) * 74) - 9);
+              const snapTop = Math.round(((state.ry ?? 0.5) * 74) - 9);
+              const clampedLeft = Math.max(2, Math.min(52, snapLeft));
+              const clampedTop = Math.max(2, Math.min(52, snapTop));
               return (
                 <View
                   key={key}
@@ -540,49 +541,52 @@ export default function ScanScreen() {
                 {processing
                   ? 'Đang chấm bài...'
                   : cornerState.allLocked
-                  ? 'Đã khóa 4/4 góc — Đang tự động chấm!'
-                  : autoScan
-                  ? 'Canh 4 ô vuông đen vào 4 khung góc'
-                  : 'Đưa toàn bộ phiếu vào khung • Rõ các ô vuông đen'}
+                  ? 'Đã khóa 4/4 góc — Đang chấm!'
+                  : 'Canh 4 ô vuông đen vào 4 khung góc'}
               </Text>
             </View>
           </View>
         </View>
 
-        {/* Bottom Controls */}
+        {/* Bottom Control Bar (below the 3:4 camera box) */}
         <SafeAreaView style={styles.bottomHud} edges={['bottom']}>
-          <TouchableOpacity
-            style={[styles.sideBtn, processing && styles.sideBtnDisabled]}
-            onPress={handlePickGallery}
-            disabled={processing}
-          >
-            <Ionicons name="images-outline" size={24} color="#FFFFFF" />
-            <Text style={styles.sideBtnLabel}>Thư viện</Text>
-          </TouchableOpacity>
+          <View style={styles.bottomControlsRow}>
+            <TouchableOpacity
+              style={[styles.sideBtn, processing && styles.sideBtnDisabled]}
+              onPress={handlePickGallery}
+              disabled={processing}
+            >
+              <Ionicons name="images-outline" size={24} color="#FFFFFF" />
+              <Text style={styles.sideBtnLabel}>Thư viện</Text>
+            </TouchableOpacity>
 
-          <TouchableOpacity
-            style={styles.shutterOuter}
-            onPress={handleCapture}
-            disabled={processing}
-            activeOpacity={0.8}
-          >
-            <View style={styles.shutterInner}>
-              {processing ? (
-                <ActivityIndicator color={COLORS.primary} size="large" />
-              ) : (
-                <Ionicons name="scan" size={30} color={COLORS.primary} />
-              )}
-            </View>
-          </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.shutterOuter}
+              onPress={handleCapture}
+              disabled={processing}
+              activeOpacity={0.8}
+            >
+              <View style={styles.shutterInner}>
+                {processing ? (
+                  <ActivityIndicator color={COLORS.primary} size="large" />
+                ) : (
+                  <Ionicons name="scan" size={30} color={COLORS.primary} />
+                )}
+              </View>
+            </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[styles.sideBtn, processing && styles.sideBtnDisabled]}
-            onPress={() => exam && router.push(`/exam/${exam.id}`)}
-            disabled={processing}
-          >
-            <Ionicons name="list-outline" size={24} color="#FFFFFF" />
-            <Text style={styles.sideBtnLabel}>Bảng điểm</Text>
-          </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.sideBtn, processing && styles.sideBtnDisabled]}
+              onPress={() => exam && router.push(`/exam/${exam.id}`)}
+              disabled={processing}
+            >
+              <Ionicons name="list-outline" size={24} color="#FFFFFF" />
+              <Text style={styles.sideBtnLabel}>Bảng điểm</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.bottomTip}>
+            Đưa sát phiếu để 4 ô vuông đen nằm gọn trong 4 khung góc
+          </Text>
         </SafeAreaView>
       </View>
 
@@ -818,7 +822,7 @@ const styles = StyleSheet.create({
   permBtnContent: { height: 48 },
   permBtnLabel: { fontSize: 15, fontWeight: '800' },
   topHud: {
-    backgroundColor: 'rgba(15, 23, 42, 0.62)',
+    backgroundColor: '#0F172A',
     paddingBottom: 10,
   },
   topBar: {
@@ -894,29 +898,27 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(245, 158, 11, 0.22)',
   },
   noKeyText: { color: '#FEF3C7', fontSize: 12, fontWeight: '700' },
-  guideContainer: {
-    flex: 1,
-    paddingHorizontal: 20,
-    paddingVertical: 14,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  guideFrame: {
+  cameraBox: {
     width: '100%',
-    height: '100%',
-    borderWidth: 1.5,
-    borderColor: 'rgba(255,255,255,0.45)',
-    borderRadius: 12,
+    aspectRatio: 3 / 4,
+    overflow: 'hidden',
+    backgroundColor: '#000000',
+    alignSelf: 'center',
+  },
+  cameraOverlay: {
+    ...StyleSheet.absoluteFillObject,
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingTop: 14,
-    paddingBottom: 14,
+    paddingTop: 12,
+    paddingBottom: 12,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.28)',
   },
-  guideFrameAuto: {
+  cameraOverlayAuto: {
     borderColor: 'rgba(239, 68, 68, 0.55)',
   },
-  guideFrameLocked: {
-    borderColor: 'rgba(34, 197, 94, 0.9)',
+  cameraOverlayLocked: {
+    borderColor: 'rgba(34, 197, 94, 0.95)',
     borderWidth: 2,
   },
   liveModeBadge: {
@@ -942,8 +944,8 @@ const styles = StyleSheet.create({
   },
   cornerBox: {
     position: 'absolute',
-    width: 78,
-    height: 78,
+    width: 74,
+    height: 74,
     borderWidth: 3,
     borderRadius: 6,
   },
@@ -955,10 +957,10 @@ const styles = StyleSheet.create({
     borderColor: '#22C55E',
     backgroundColor: 'rgba(34, 197, 94, 0.18)',
   },
-  cornerBoxTL: { top: -2, left: -2 },
-  cornerBoxTR: { top: -2, right: -2 },
-  cornerBoxBL: { bottom: -2, left: -2 },
-  cornerBoxBR: { bottom: -2, right: -2 },
+  cornerBoxTL: { top: 6, left: 6 },
+  cornerBoxTR: { top: 6, right: 6 },
+  cornerBoxBL: { bottom: 6, left: 6 },
+  cornerBoxBR: { bottom: 6, right: 6 },
   cornerSnapSquare: {
     position: 'absolute',
     width: 18,
@@ -976,12 +978,26 @@ const styles = StyleSheet.create({
   },
   guideBadgeText: { color: '#F8FAFC', fontSize: 12, fontWeight: '600' },
   bottomHud: {
+    flex: 1,
+    backgroundColor: '#0F172A',
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: SPACING.lg,
+    paddingTop: 10,
+    paddingBottom: 10,
+    gap: 10,
+  },
+  bottomControlsRow: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingTop: 14,
-    paddingBottom: 14,
-    backgroundColor: 'rgba(15, 23, 42, 0.75)',
+  },
+  bottomTip: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
   },
   sideBtn: { alignItems: 'center', gap: 4, width: 76 },
   sideBtnDisabled: { opacity: 0.45 },
