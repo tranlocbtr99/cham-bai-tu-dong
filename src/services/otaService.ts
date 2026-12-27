@@ -136,8 +136,8 @@ export async function checkForOtaUpdate(): Promise<OtaCheckResult> {
     if (ghRelease) return ghRelease;
 
     return {
-      status: 'dev_mode',
-      message: 'Đang chạy ở chế độ phát triển. Bản cài đặt APK/EAS sẽ tự động cập nhật OTA.',
+      status: 'up_to_date',
+      message: `Ứng dụng đang ở phiên bản mới nhất (v${info.version}).`,
       currentVersion: info.version,
       channel: info.channel,
     };
